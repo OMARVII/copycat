@@ -229,6 +229,8 @@ public enum M365MCPError: Error, LocalizedError, Sendable {
 public actor M365MCPClient {
     private static let tokenKeychainAccount = "m365.mcp.oauth.tokens"
     private static let endpointDefaultsKey = "sw.m365.mcpEndpointURL"
+    private static let subscribedChannelsKey = "sw.m365.subscribedChannelIds"
+    private static let customizedChannelsKey = "sw.m365.customizedChannelSubscriptions"
 
     private enum ToolStrategy: Sendable {
         case dispatcher(toolName: String, area: String)
@@ -242,12 +244,15 @@ public actor M365MCPClient {
     private var endpointDetectedFrom: String?
     private var discoveredServers: [DiscoveredLocalMCPServer]
     private var tokens: StoredOAuthTokens?
+    private var didLoadStoredTokens: Bool = false
     private var mcpSessionId: String?
     private var toolStrategy: ToolStrategy?
     private var initTask: Task<Void, Error>?
     private var refreshTask: Task<Void, Error>?
     private var rpcCounter: Int = 1
     private var cachedProfile: M365UserProfile?
+    private var cachedChannels: [TeamsChannelDescriptor] = []
+    private var lastChannelListFetch: Date?
 
     public init(
         keychain: KeychainStore = KeychainStore(),
@@ -261,8 +266,10 @@ public actor M365MCPClient {
         cfg.httpMaximumConnectionsPerHost = 6
         self.session = URLSession(configuration: cfg)
 
-        let storedTokens = Self.loadTokens(from: keychain)
-        self.tokens = storedTokens
+        // Never call SecItemCopyMatching synchronously in init(): if an ad-hoc rebuild triggers
+        // a macOS Keychain ACL prompt, blocking init() freezes main-thread window creation.
+        // Tokens are hydrated off-thread via `restoreStoredSession()` after the window opens.
+        self.tokens = nil
 
         let discovered = autoDiscoverLocalMCP ? LocalMCPDiscovery.discoverAll() : []
         self.discoveredServers = discovered
@@ -279,8 +286,6 @@ public actor M365MCPClient {
             resolvedURL = envURL
         } else if let savedURL, !savedURL.isEmpty {
             resolvedURL = savedURL
-        } else if let tokenEndpoint = storedTokens?.endpointURL, !tokenEndpoint.isEmpty {
-            resolvedURL = tokenEndpoint
         } else if let preferred = discovered.first(where: { $0.isLikelyWorkspaceChat }) {
             resolvedURL = preferred.url
         } else {
@@ -354,10 +359,32 @@ public actor M365MCPClient {
         return nil
     }
 
-    public func isSignedIn() -> Bool {
-        if tokens == nil {
-            tokens = Self.loadTokens(from: keychain)
+    /// Hydrates saved OAuth tokens from macOS Keychain off the main thread and off Swift's
+    /// cooperative thread pool so Keychain IPC or ACL prompts can never stall window boot.
+    public func restoreStoredSession() async {
+        guard !didLoadStoredTokens else { return }
+        didLoadStoredTokens = true
+        let kc = keychain
+        let loaded: StoredOAuthTokens? = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: Self.loadTokens(from: kc))
+            }
         }
+        guard tokens == nil, let loaded else { return }
+        tokens = loaded
+        if endpointURLString.isEmpty, !loaded.endpointURL.isEmpty {
+            endpointURLString = loaded.endpointURL
+            if let matched = discoveredServers.first(where: { $0.url == loaded.endpointURL }) {
+                endpointDisplayName = matched.name
+                endpointDetectedFrom = matched.detectedFrom
+            } else if let host = URL(string: loaded.endpointURL)?.host, !host.isEmpty {
+                endpointDisplayName = host
+                endpointDetectedFrom = nil
+            }
+        }
+    }
+
+    public func isSignedIn() -> Bool {
         guard let tokens, !endpointURLString.isEmpty else { return false }
         return tokens.endpointURL == endpointURLString
     }
@@ -398,6 +425,7 @@ public actor M365MCPClient {
     }
 
     public func signOut() {
+        didLoadStoredTokens = true
         tokens = nil
         mcpSessionId = nil
         toolStrategy = nil
@@ -471,6 +499,7 @@ public actor M365MCPClient {
             redirectURI: redirectURI,
             codeVerifier: verifier
         )
+        self.didLoadStoredTokens = true
         self.tokens = newTokens
         self.mcpSessionId = nil
         self.toolStrategy = nil
@@ -619,10 +648,223 @@ public actor M365MCPClient {
         outlookThreads: [ThreadDetail]
     ) {
         let profile = try await fetchMyProfile()
-        async let teamsTask = syncTeamsChats(profile: profile, limit: chatLimit)
+        async let chatsTask = syncTeamsChats(profile: profile, limit: chatLimit)
+        async let channelsTask = syncSubscribedTeamsChannels(profile: profile)
         async let mailTask = syncOutlookMail(profile: profile, limit: mailLimit)
-        let (teams, mail) = try await (teamsTask, mailTask)
-        return (profile, teams, mail)
+        let (chats, channels, mail) = try await (chatsTask, channelsTask, mailTask)
+        return (profile, chats + channels, mail)
+    }
+
+    // MARK: - Teams Channels Discovery & Subscription
+
+    public func subscribedChannelIds() -> Set<String> {
+        let saved = UserDefaults.standard.stringArray(forKey: Self.subscribedChannelsKey) ?? []
+        return Set(saved)
+    }
+
+    public func setChannelSubscribed(_ channel: TeamsChannelDescriptor, subscribed: Bool) {
+        var ids = subscribedChannelIds()
+        if subscribed {
+            ids.insert(channel.id)
+        } else {
+            ids.remove(channel.id)
+        }
+        UserDefaults.standard.set(Array(ids).sorted(), forKey: Self.subscribedChannelsKey)
+        UserDefaults.standard.set(true, forKey: Self.customizedChannelsKey)
+    }
+
+    public func fetchAvailableTeamsChannels(forceRefresh: Bool = false) async throws -> [TeamsChannelDescriptor] {
+        if !forceRefresh, !cachedChannels.isEmpty,
+           let last = lastChannelListFetch, Date().timeIntervalSince(last) < 600 {
+            return cachedChannels
+        }
+        let teamsResp = try await callM365(op: "graphs__list_teams", args: [:])
+        let teamDicts = teamsResp["value"] as? [[String: Any]] ?? []
+        guard !teamDicts.isEmpty else {
+            cachedChannels = []
+            lastChannelListFetch = Date()
+            return []
+        }
+
+        let limitedTeams = Array(teamDicts.prefix(12))
+        var discovered: [TeamsChannelDescriptor] = []
+
+        await withTaskGroup(of: [TeamsChannelDescriptor].self) { group in
+            for team in limitedTeams {
+                guard let teamId = team["id"] as? String else { continue }
+                let teamName = ((team["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Team"
+                group.addTask { [self] in
+                    await self.fetchChannelsForTeam(teamId: teamId, teamName: teamName)
+                }
+            }
+            for await list in group {
+                discovered.append(contentsOf: list)
+            }
+        }
+
+        let sorted = discovered.sorted { lhs, rhs in
+            if lhs.teamName != rhs.teamName { return lhs.teamName.localizedCaseInsensitiveCompare(rhs.teamName) == .orderedAscending }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+        cachedChannels = sorted
+        lastChannelListFetch = Date()
+        return sorted
+    }
+
+    private func syncSubscribedTeamsChannels(profile: M365UserProfile) async -> [ThreadDetail] {
+        guard let allChannels = try? await fetchAvailableTeamsChannels(), !allChannels.isEmpty else {
+            return []
+        }
+
+        let targetChannels: [TeamsChannelDescriptor]
+        let customized = UserDefaults.standard.bool(forKey: Self.customizedChannelsKey)
+        if customized {
+            let subIds = subscribedChannelIds()
+            targetChannels = allChannels.filter { subIds.contains($0.id) }
+        } else {
+            // Smart default on first connect: auto-subscribe up to 4 top channels (preferring non-General active topic channels first)
+            let nonGeneral = allChannels.filter { $0.displayName.lowercased() != "general" }
+            let chosen = Array((nonGeneral + allChannels.filter { $0.displayName.lowercased() == "general" }).prefix(4))
+            UserDefaults.standard.set(chosen.map(\.id), forKey: Self.subscribedChannelsKey)
+            targetChannels = chosen
+        }
+        guard !targetChannels.isEmpty else { return [] }
+
+        var results: [ThreadDetail] = []
+        await withTaskGroup(of: ThreadDetail?.self) { group in
+            for ch in targetChannels.prefix(8) {
+                group.addTask { [self] in
+                    await self.fetchSingleChannelThread(
+                        channel: ch,
+                        myUserId: profile.id,
+                        myDisplayName: profile.displayName
+                    )
+                }
+            }
+            for await item in group {
+                if let item { results.append(item) }
+            }
+        }
+        return results.sorted { $0.summary.updatedAt > $1.summary.updatedAt }
+    }
+
+    private func fetchChannelsForTeam(teamId: String, teamName: String) async -> [TeamsChannelDescriptor] {
+        guard let chResp = try? await callM365(op: "graphs__list_channels", args: ["teamId": teamId]),
+              let chDicts = chResp["value"] as? [[String: Any]] else {
+            return []
+        }
+        return chDicts.compactMap { ch -> TeamsChannelDescriptor? in
+            guard let chId = ch["id"] as? String,
+                  let name = (ch["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { return nil }
+            return TeamsChannelDescriptor(
+                teamId: teamId,
+                teamName: teamName,
+                channelId: chId,
+                displayName: name,
+                webUrl: ch["webUrl"] as? String
+            )
+        }
+    }
+
+    private func fetchSingleChannelThread(
+        channel: TeamsChannelDescriptor,
+        myUserId: String,
+        myDisplayName: String
+    ) async -> ThreadDetail? {
+        guard let resp = try? await callM365(
+            op: "graphs__list_channel_messages",
+            args: ["teamId": channel.teamId, "channelId": channel.channelId, "top": 8]
+        ) else { return nil }
+        let rawMsgs = resp["value"] as? [[String: Any]] ?? []
+        return Self.buildTeamsChannelThread(
+            channel: channel,
+            rawMessages: rawMsgs,
+            myUserId: myUserId,
+            myDisplayName: myDisplayName
+        )
+    }
+
+    public func fetchLatestChannelMessages(teamId: String, channelId: String, threadId: String) async throws -> [MessageItem] {
+        let profile = try await fetchMyProfile()
+        let resp = try await callM365(op: "graphs__list_channel_messages", args: ["teamId": teamId, "channelId": channelId, "top": 15])
+        let rawMsgs = resp["value"] as? [[String: Any]] ?? []
+        return Self.parseTeamsMessages(rawMessages: rawMsgs, threadId: threadId, myUserId: profile.id)
+    }
+
+    public func fetchTodayEvents() async -> [CalendarEventSummary] {
+        guard isSignedIn() else { return [] }
+        let now = Date()
+        let start = now.addingTimeInterval(-10 * 60)
+        let cal = Calendar.current
+        let endOfDay = cal.date(bySettingHour: 23, minute: 59, second: 59, of: now) ?? now.addingTimeInterval(12 * 3600)
+        let fmt = Date.ISO8601FormatStyle()
+        let args: [String: Any] = [
+            "startDateTime": fmt.format(start),
+            "endDateTime": fmt.format(endOfDay),
+            "top": 10
+        ]
+        guard let resp = try? await callM365(op: "graphs__list_events", args: args),
+              let items = resp["value"] as? [[String: Any]] else {
+            return []
+        }
+        return items.compactMap { item -> CalendarEventSummary? in
+            if (item["isCancelled"] as? Bool) == true { return nil }
+            guard let id = item["id"] as? String else { return nil }
+            let subject = ((item["subject"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Meeting"
+            let startObj = item["start"] as? [String: Any]
+            let endObj = item["end"] as? [String: Any]
+            guard let startStr = startObj?["dateTime"] as? String,
+                  let startAt = Self.parseGraphEventDate(startStr, timeZone: startObj?["timeZone"] as? String) else {
+                return nil
+            }
+            let endAt = (endObj?["dateTime"] as? String).flatMap {
+                Self.parseGraphEventDate($0, timeZone: endObj?["timeZone"] as? String)
+            } ?? startAt.addingTimeInterval(1800)
+
+            let online = item["onlineMeeting"] as? [String: Any]
+            let joinUrl = (online?["joinUrl"] as? String)
+                ?? (item["onlineMeetingUrl"] as? String)
+                ?? (item["webLink"] as? String)
+            let loc = (item["location"] as? [String: Any])?["displayName"] as? String
+            let org = ((item["organizer"] as? [String: Any])?["emailAddress"] as? [String: Any])?["name"] as? String
+            return CalendarEventSummary(
+                id: id,
+                subject: subject,
+                startAt: startAt,
+                endAt: endAt,
+                joinUrl: joinUrl,
+                location: (loc?.isEmpty == false) ? loc : nil,
+                organizerName: org
+            )
+        }
+        .filter { $0.endAt > now }
+        .sorted { $0.startAt < $1.startAt }
+    }
+
+    public func searchPeople(query: String) async -> [ColleagueContact] {
+        guard isSignedIn() else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var args: [String: Any] = ["top": 12]
+        if !trimmed.isEmpty { args["search"] = trimmed }
+        guard let resp = try? await callM365(op: "graphs__list_people", args: args),
+              let items = resp["value"] as? [[String: Any]] else {
+            return []
+        }
+        var contacts: [ColleagueContact] = []
+        var seen = Set<String>()
+        for p in items {
+            let name = (p["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let scored = p["scoredEmailAddresses"] as? [[String: Any]]
+            let email = (scored?.first?["address"] as? String)
+                ?? (p["userPrincipalName"] as? String)
+                ?? (p["mail"] as? String)
+                ?? ""
+            guard email.contains("@"), !seen.contains(email.lowercased()) else { continue }
+            seen.insert(email.lowercased())
+            contacts.append(ColleagueContact(name: name.isEmpty ? email : name, email: email))
+        }
+        return contacts
     }
 
     private func syncTeamsChats(profile: M365UserProfile, limit: Int) async throws -> [ThreadDetail] {
@@ -683,18 +925,57 @@ public actor M365MCPClient {
         return items.compactMap { Self.buildOutlookThread(rawMail: $0, myEmail: profile.email) }
     }
 
+    public struct HydratedMailPayload: Sendable {
+        public let body: String?
+        public let toSummary: String?
+        public let ccSummary: String?
+        public let attachments: [MailAttachmentSummary]
+    }
+
     public func fetchFullMailBody(messageId: String) async throws -> String? {
+        try await fetchFullMailDetail(messageId: messageId).body
+    }
+
+    public func fetchFullMailDetail(messageId: String) async throws -> HydratedMailPayload {
         let resp = try await callM365(op: "graphs__get_mail", args: ["messageId": messageId])
-        if let readable = resp["readableText"] as? String, !readable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return readable.trimmingCharacters(in: .whitespacesAndNewlines)
+        let toSum = Self.extractRecipientSummary(from: resp, key: "toRecipients")
+        let ccSum = Self.extractRecipientSummary(from: resp, key: "ccRecipients")
+        let hasAtt = (resp["hasAttachments"] as? Bool) ?? false
+
+        var bodyText: String? = nil
+        if let body = resp["body"] as? [String: Any], let content = body["content"] as? String, !content.isEmpty {
+            let type = (body["contentType"] as? String)?.lowercased() ?? "html"
+            bodyText = (type == "html") ? Self.stripHTML(content) : content.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let readable = resp["readableText"] as? String, !readable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            bodyText = readable.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let preview = resp["bodyPreview"] as? String, !preview.isEmpty {
+            bodyText = preview
         }
-        if let body = resp["body"] as? [String: Any], let content = body["content"] as? String {
-            return Self.stripHTML(content)
+
+        var attachments: [MailAttachmentSummary] = []
+        if hasAtt, let attResp = try? await callM365(op: "graphs__list_mail_attachments", args: ["messageId": messageId, "top": 12]),
+           let attItems = attResp["value"] as? [[String: Any]] {
+            attachments = attItems.compactMap { item in
+                guard (item["isInline"] as? Bool) != true,
+                      let id = item["id"] as? String,
+                      let name = item["name"] as? String else { return nil }
+                return MailAttachmentSummary(
+                    id: id,
+                    name: name,
+                    sizeBytes: (item["size"] as? Int) ?? 0,
+                    contentType: (item["contentType"] as? String) ?? "application/octet-stream"
+                )
+            }
         }
-        if let preview = resp["bodyPreview"] as? String, !preview.isEmpty {
-            return preview
-        }
-        return nil
+        return HydratedMailPayload(body: bodyText, toSummary: toSum, ccSummary: ccSum, attachments: attachments)
+    }
+
+    public func markOutlookMailRead(messageId: String, isRead: Bool) async {
+        guard isSignedIn(), !messageId.isEmpty else { return }
+        _ = try? await callM365(op: "graphs__update_mail", args: [
+            "messageId": messageId,
+            "changes": ["isRead": isRead]
+        ])
     }
 
     public func fetchLatestTeamsMessages(chatId: String, threadId: String) async throws -> [MessageItem] {
@@ -734,16 +1015,85 @@ public actor M365MCPClient {
         }
 
         do {
+            let formattedHTML = TeamsMessageFormatter.formatHTML(text)
             let resp = try await callM365(op: "graphs__send_chat_message", args: [
                 "chatId": chatId,
                 "recipient": recipientObj,
                 "body": [
-                    "contentType": "text",
-                    "content": text
+                    "contentType": "html",
+                    "content": formattedHTML
                 ]
             ])
             let msgId = resp["id"] as? String
             return ExternalDeliveryResult(delivered: true, serverMessageId: msgId, message: "Delivered to \(recipientTarget) on Teams")
+        } catch {
+            return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
+        }
+    }
+
+    public func sendTeamsChannelMessage(
+        teamId: String,
+        channelId: String,
+        replyToMessageId: String?,
+        channelLabel: String,
+        text: String
+    ) async -> ExternalDeliveryResult {
+        guard isSignedIn() else {
+            return ExternalDeliveryResult(delivered: false, message: "Sign in to Microsoft 365 in Connections to post to Teams channels.")
+        }
+        do {
+            let formattedHTML = TeamsMessageFormatter.formatHTML(text)
+            let op: String
+            var args: [String: Any] = [
+                "teamId": teamId,
+                "channelId": channelId,
+                "body": [
+                    "contentType": "html",
+                    "content": formattedHTML
+                ]
+            ]
+            if let replyTo = replyToMessageId, !replyTo.isEmpty {
+                op = "graphs__reply_to_channel_message"
+                args["messageId"] = replyTo
+            } else {
+                op = "graphs__send_channel_message"
+            }
+            let resp = try await callM365(op: op, args: args)
+            let msgId = resp["id"] as? String
+            return ExternalDeliveryResult(delivered: true, serverMessageId: msgId, message: "Posted to \(channelLabel) on Teams")
+        } catch {
+            return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
+        }
+    }
+
+    public func sendNewOutlookMail(
+        to: [String],
+        cc: [String] = [],
+        subject: String,
+        body: String
+    ) async -> ExternalDeliveryResult {
+        guard isSignedIn() else {
+            return ExternalDeliveryResult(delivered: false, message: "Sign in to Microsoft 365 in Connections to send email.")
+        }
+        let cleanTo = to.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.contains("@") }
+        guard !cleanTo.isEmpty else {
+            return ExternalDeliveryResult(delivered: false, message: "Add at least one valid recipient email address.")
+        }
+        var messageObj: [String: Any] = [
+            "subject": subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(No subject)" : subject,
+            "body": [
+                "contentType": "text",
+                "content": body
+            ],
+            "toRecipients": cleanTo.map { ["emailAddress": ["address": $0]] }
+        ]
+        let cleanCC = cc.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.contains("@") }
+        if !cleanCC.isEmpty {
+            messageObj["ccRecipients"] = cleanCC.map { ["emailAddress": ["address": $0]] }
+        }
+        do {
+            _ = try await callM365(op: "graphs__send_mail", args: ["message": messageObj])
+            return ExternalDeliveryResult(delivered: true, message: "Email sent to \(cleanTo.joined(separator: ", "))")
         } catch {
             return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
         }
@@ -834,8 +1184,22 @@ public actor M365MCPClient {
         var parsed: [MessageItem] = []
         for msg in rawMessages {
             guard let id = msg["id"] as? String else { continue }
-            let text = (msg["readableText"] as? String)?
+            var text = (msg["readableText"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if text.isEmpty, let bodyObj = msg["body"] as? [String: Any], let html = bodyObj["content"] as? String {
+                let cleaned = Self.stripHTML(html)
+                if !cleaned.isEmpty { text = cleaned }
+            }
+            if text.isEmpty {
+                let attachments = msg["attachments"] as? [[String: Any]] ?? []
+                if let firstName = attachments.first?["name"] as? String, !firstName.isEmpty {
+                    text = "📎 Shared file: \(firstName)"
+                } else if !attachments.isEmpty {
+                    text = "📎 Shared an attachment"
+                } else if let html = (msg["body"] as? [String: Any])?["content"] as? String, html.lowercased().contains("<img") {
+                    text = "🖼 Shared an image"
+                }
+            }
             guard !text.isEmpty else { continue }
 
             let fromObj = msg["from"] as? [String: Any]
@@ -1029,12 +1393,94 @@ public actor M365MCPClient {
         )
     }
 
+    /// Builds a clean ThreadDetail for a subscribed Microsoft Teams Channel.
+    public static func buildTeamsChannelThread(
+        channel: TeamsChannelDescriptor,
+        rawMessages: [[String: Any]],
+        myUserId: String,
+        myDisplayName: String
+    ) -> ThreadDetail? {
+        let threadId = "teams-live-ch-\(channel.teamId)-\(channel.channelId)"
+        let messages = parseTeamsMessages(rawMessages: rawMessages, threadId: threadId, myUserId: myUserId)
+        guard let latest = messages.last else { return nil }
+
+        let latestRawId = latest.id.replacingOccurrences(of: "teams-msg-", with: "")
+        let youRepliedLast = latest.isFromUser
+        let recentOthers = Array(messages.suffix(4)).filter { !$0.isFromUser }
+        let mentionedYou = recentOthers.contains { textMentionsUser($0.body, displayName: myDisplayName) }
+        let asksQuestion = recentOthers.contains {
+            let noURL = $0.body.replacingOccurrences(of: "https?://\\S+", with: "", options: .regularExpression)
+            return noURL.contains("?")
+        }
+
+        let bucket: InboxBucket
+        let replyState: ReplyState
+        let priority: ThreadPriority
+        var whyBadge: String? = nil
+
+        if youRepliedLast {
+            bucket = .inProgress
+            replyState = .youReplied
+            priority = .low
+            whyBadge = "You posted"
+        } else if mentionedYou {
+            bucket = .needsYou
+            replyState = .needsYourReply
+            priority = .high
+            whyBadge = "Mentioned"
+        } else if asksQuestion {
+            bucket = .needsYou
+            replyState = .needsYourReply
+            priority = .medium
+            whyBadge = "Channel"
+        } else {
+            bucket = .inProgress
+            replyState = .none
+            priority = .low
+            whyBadge = "Channel"
+        }
+
+        let label = "#\(channel.displayName)"
+        let fullChannel = "#\(channel.displayName) · \(channel.teamName)"
+        let cleanPreview = OrcaBridge.cleanPreviewText(latest.body, maxLength: 145)
+        let previewText = youRepliedLast ? "You: \(cleanPreview)" : "\(latest.authorName): \(cleanPreview)"
+
+        return ThreadDetail(
+            summary: InboxRowSummary(
+                id: threadId,
+                source: .teams,
+                scope: .work,
+                bucket: bucket,
+                replyState: replyState,
+                priority: priority,
+                isUnread: mentionedYou && !youRepliedLast,
+                senderName: latest.authorName,
+                channelOrWorkspace: label,
+                projectName: channel.teamName,
+                title: fullChannel,
+                preview: String(previewText.prefix(150)),
+                whyBadge: whyBadge,
+                updatedAt: latest.timestamp,
+                externalId: "\(channel.teamId)|\(channel.channelId)",
+                recipientType: "channel",
+                recipientTarget: "\(channel.teamId)|\(channel.channelId)|\(latestRawId)",
+                webUrl: channel.webUrl
+            ),
+            whereLabel: "\(fullChannel) · Teams Channel",
+            messages: messages,
+            draftRecipientLabel: "Reply in \(label)"
+        )
+    }
+
     public static func buildOutlookThread(rawMail: [String: Any], myEmail: String) -> ThreadDetail? {
         guard let id = rawMail["id"] as? String else { return nil }
         let subject = ((rawMail["subject"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "(No subject)"
         let preview = OrcaBridge.cleanPreviewText((rawMail["bodyPreview"] as? String) ?? "", maxLength: 150)
         let isRead = (rawMail["isRead"] as? Bool) ?? true
         let webUrl = rawMail["webLink"] as? String
+        let hasAttachments = (rawMail["hasAttachments"] as? Bool) ?? false
+        let toSummary = extractRecipientSummary(from: rawMail, key: "toRecipients")
+        let ccSummary = extractRecipientSummary(from: rawMail, key: "ccRecipients")
         let receivedAt = parseISO8601(rawMail["receivedDateTime"] as? String)
             ?? parseISO8601(rawMail["sentDateTime"] as? String)
             ?? Date()
@@ -1082,7 +1528,10 @@ public actor M365MCPClient {
                 externalId: id,
                 recipientType: "mail",
                 recipientTarget: senderEmail.isEmpty ? resolvedSender : senderEmail,
-                webUrl: webUrl
+                webUrl: webUrl,
+                hasAttachments: hasAttachments,
+                toRecipientsSummary: toSummary,
+                ccRecipientsSummary: ccSummary
             ),
             whereLabel: "Outlook · \(senderEmail.isEmpty ? resolvedSender : senderEmail)",
             messages: [
@@ -1097,6 +1546,20 @@ public actor M365MCPClient {
             ],
             draftRecipientLabel: "Reply to \(resolvedSender)"
         )
+    }
+
+    public static func extractRecipientSummary(from rawMail: [String: Any], key: String) -> String? {
+        guard let list = rawMail[key] as? [[String: Any]], !list.isEmpty else { return nil }
+        let labels = list.compactMap { item -> String? in
+            let ea = (item["emailAddress"] as? [String: Any]) ?? item
+            let name = (ea["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let addr = (ea["address"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !name.isEmpty { return name }
+            return addr.isEmpty ? nil : addr
+        }
+        guard !labels.isEmpty else { return nil }
+        if labels.count <= 3 { return labels.joined(separator: ", ") }
+        return labels.prefix(3).joined(separator: ", ") + " +\(labels.count - 3)"
     }
 
     /// Extracts sender name and email from standard Microsoft Graph dicts (`from.emailAddress`, `sender.emailAddress`)
@@ -1396,8 +1859,8 @@ public actor M365MCPClient {
     // MARK: - OAuth Helpers
 
     private func validAccessToken() async throws -> String {
-        if tokens == nil {
-            tokens = Self.loadTokens(from: keychain)
+        if tokens == nil && !didLoadStoredTokens {
+            await restoreStoredSession()
         }
         guard let current = tokens, current.endpointURL == endpointURLString else {
             throw M365MCPError.notSignedIn
@@ -1517,6 +1980,7 @@ public actor M365MCPClient {
     }
 
     private func applyRefreshedTokens(_ updated: StoredOAuthTokens) {
+        self.didLoadStoredTokens = true
         self.tokens = updated
         saveTokens(updated)
     }
@@ -1570,17 +2034,33 @@ public actor M365MCPClient {
 
     private static func parseISO8601(_ str: String?) -> Date? {
         guard let str, !str.isEmpty else { return nil }
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFrac.date(from: str) { return d }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: str)
+        if let d = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(str) {
+            return d
+        }
+        return try? Date.ISO8601FormatStyle().parse(str)
     }
 
-    /// Converts raw Microsoft Graph HTML email bodies into clean, readable prose:
+    private static func parseGraphEventDate(_ str: String, timeZone: String?) -> Date? {
+        if let iso = parseISO8601(str) { return iso }
+        // Graph calendar events often return `"2026-12-18T14:00:00.0000000"` without trailing Z
+        let trimmed = str.replacingOccurrences(of: "\\.\\d+$", with: "", options: .regularExpression)
+        if let tz = timeZone?.uppercased(), tz == "UTC" || tz == "GMT" {
+            return parseISO8601(trimmed + "Z")
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        if let tz = timeZone, let zone = TimeZone(identifier: tz) {
+            formatter.timeZone = zone
+        } else {
+            formatter.timeZone = TimeZone.current
+        }
+        return formatter.date(from: trimmed)
+    }
+
+    /// Converts raw Microsoft Graph HTML email bodies into clean, readable prose with clickable Markdown links:
     /// strips `<head>`, `<style>`, `<script>`, HTML comments, and enterprise external-sender `CAUTION:` banners,
-    /// decodes named + numeric HTML entities, and normalizes paragraph spacing.
+    /// preserves `<a href="https://...">` links as `[label](url)`, decodes HTML entities, and normalizes spacing.
     public static func stripHTML(_ html: String) -> String {
         var text = html
         // Remove non-content blocks & HTML comments (case-insensitive, matching across newlines)
@@ -1593,6 +2073,32 @@ public actor M365MCPClient {
         ]
         for pattern in blockPatterns {
             text = text.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+
+        // Preserve meaningful HTTP(S) anchor links as Markdown `[label](url)` before stripping tags
+        if let anchorRegex = try? NSRegularExpression(pattern: "(?is)<a[^>]+href\\s*=\\s*[\"'](https?://[^\"'\\s]+)[\"'][^>]*>(.*?)</a>") {
+            let nsText = text as NSString
+            let matches = anchorRegex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+            if !matches.isEmpty {
+                var mutable = text
+                for match in matches.reversed() {
+                    let urlStr = nsText.substring(with: match.range(at: 1))
+                        .replacingOccurrences(of: "&amp;", with: "&")
+                    let rawInner = nsText.substring(with: match.range(at: 2))
+                        .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let swiftRange = Range(match.range, in: mutable) {
+                        if rawInner.isEmpty {
+                            mutable.replaceSubrange(swiftRange, with: "")
+                        } else if rawInner.hasPrefix("http://") || rawInner.hasPrefix("https://") {
+                            mutable.replaceSubrange(swiftRange, with: "[\(rawInner)](\(urlStr))")
+                        } else {
+                            mutable.replaceSubrange(swiftRange, with: "[\(rawInner)](\(urlStr))")
+                        }
+                    }
+                }
+                text = mutable
+            }
         }
 
         // Convert structural tags to clean line breaks / bullets

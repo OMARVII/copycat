@@ -2,12 +2,13 @@ import SingleWorkspaceCore
 import SwiftUI
 
 /// Native Master-Detail Split View for dedicated Microsoft Teams (`⌘2`) and Microsoft Outlook (`⌘3`) views.
-/// Mirrors the calm precision of Apple Mail, Superhuman, and Copycat's Agents view:
-/// - Left 328pt conversation rail with rich 2-line (Teams) / 3-line (Outlook) cards & bucket pills
-/// - Right full-height ThreadDetailView with instant <0.5ms LRU switching and zero blank void.
+/// - Teams splits cleanly into **Direct Messages**, **Group Chats**, and **Subscribed Channels (`#`)**.
+/// - Outlook shows sender, subject, preview, attachment paperclip, and snooze badges side-by-side with full reader.
+/// - Single-layer elevation (zero border+shadow stacking), `ScrollViewReader` keyboard follow, and inline `/` filter.
 struct ChannelSplitView: View {
     @Bindable var controller: WorkspaceController
     @Environment(\.dream) private var p
+    @FocusState private var railFilterFocused: Bool
 
     private var isTeams: Bool { controller.destination == .teams }
     private var channelSource: SourceKind { isTeams ? .teams : .outlook }
@@ -15,8 +16,8 @@ struct ChannelSplitView: View {
     var body: some View {
         HStack(spacing: 0) {
             leftListPane
-                .frame(width: 328)
-                .background(p.appSurface.opacity(p.isDark ? 0.55 : 0.72))
+                .frame(width: 318)
+                .background(p.appSurface.opacity(p.isDark ? 0.55 : 0.68))
                 .overlay(alignment: .trailing) {
                     Rectangle().fill(p.line).frame(width: 1)
                 }
@@ -28,23 +29,26 @@ struct ChannelSplitView: View {
         .onAppear {
             controller.ensureSplitSelection()
         }
+        .onChange(of: controller.inlineFilterActive) { _, active in
+            if active { DispatchQueue.main.async { railFilterFocused = true } }
+        }
     }
 
     // MARK: - Left Conversation Rail
 
     private var leftListPane: some View {
         VStack(spacing: 0) {
-            // Rail Header
-            HStack(spacing: 9) {
-                SourceTile(source: channelSource, size: 20)
+            // Compact 48pt Rail Header
+            HStack(spacing: 8) {
+                SourceTile(source: channelSource, size: 19)
                 Text(isTeams ? "Teams" : "Outlook")
-                    .font(DreamFont.sans(15.5, weight: .semibold))
+                    .font(DreamFont.sans(15, weight: .semibold))
                     .tracking(-0.2)
                     .foregroundStyle(p.text)
 
                 if controller.rows.count > 0 {
                     Text("\(controller.rows.count)")
-                        .font(DreamFont.sans(11.5, weight: .medium))
+                        .font(DreamFont.sans(11, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(p.faint)
                         .padding(.horizontal, 6)
@@ -56,31 +60,84 @@ struct ChannelSplitView: View {
                 Spacer()
 
                 Button {
-                    Task { await controller.syncAllNow() }
+                    controller.toggleInlineFilter()
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(controller.isSyncing ? p.accent : p.faint)
-                        .frame(width: 26, height: 26)
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle((controller.inlineFilterActive || controller.unreadOnlyFilter) ? p.accent : p.faint)
+                        .frame(width: 24, height: 24)
+                        .background((controller.inlineFilterActive || controller.unreadOnlyFilter) ? p.accentSoft : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DreamPressButtonStyle(scale: 0.94))
+                .help("Filter (/)")
+
+                Button {
+                    Task { await controller.syncAllNow() }
+                } label: {
+                    Group {
+                        if controller.isSyncing {
+                            CopycatSpinner(size: 11)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(p.faint)
+                        }
+                    }
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(DreamPressButtonStyle(scale: 0.94))
                 .help("Sync workspace (⌘⇧R)")
             }
-            .frame(height: 52)
+            .frame(height: 48)
             .padding(.horizontal, 14)
 
-            // Compact Bucket Pills
+            // Non-truncating Compact Bucket Pills (fits 2-digit counts cleanly inside 318pt)
             HStack(spacing: 3) {
-                compactBucketPill(.needsYou, label: "Needs reply", count: controller.bucketCount(.needsYou))
+                compactBucketPill(.needsYou, label: "Reply", count: controller.bucketCount(.needsYou))
                 compactBucketPill(.inProgress, label: "Waiting", count: controller.bucketCount(.inProgress))
                 compactBucketPill(.closed, label: "Done", count: nil)
                 compactBucketPill(.hidden, label: "Muted", count: controller.bucketCount(.hidden))
             }
             .padding(.horizontal, 10)
-            .padding(.bottom, 10)
+            .padding(.bottom, 9)
             .overlay(alignment: .bottom) {
                 Rectangle().fill(p.line).frame(height: 1)
+            }
+
+            if controller.inlineFilterActive {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(p.faint)
+                    TextField("Filter…", text: $controller.inlineFilterQuery)
+                        .textFieldStyle(.plain)
+                        .font(DreamFont.sans(12))
+                        .foregroundStyle(p.text)
+                        .focused($railFilterFocused)
+                        .onChange(of: controller.inlineFilterQuery) { _, _ in
+                            controller.applyLocalFilter()
+                        }
+                    Button {
+                        controller.unreadOnlyFilter.toggle()
+                        controller.applyLocalFilter()
+                    } label: {
+                        Text("Unread")
+                            .font(DreamFont.sans(10.5, weight: controller.unreadOnlyFilter ? .medium : .regular))
+                            .foregroundStyle(controller.unreadOnlyFilter ? p.accentText : p.dim)
+                            .padding(.horizontal, 6)
+                            .frame(height: 19)
+                            .background(controller.unreadOnlyFilter ? p.accentSoft : p.wash)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(p.appBg.opacity(0.6))
+                .overlay(alignment: .bottom) { Rectangle().fill(p.line).frame(height: 1) }
             }
 
             if !controller.m365Auth.signedIn {
@@ -90,18 +147,28 @@ struct ChannelSplitView: View {
             if controller.rows.isEmpty {
                 railEmptyState
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        if isTeams {
-                            teamsGroupedList
-                        } else {
-                            ForEach(Array(controller.rows.enumerated()), id: \.element.id) { idx, row in
-                                splitCard(index: idx, row: row)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            if isTeams {
+                                teamsGroupedList
+                            } else {
+                                ForEach(controller.rows) { row in
+                                    splitCard(row: row)
+                                        .id(row.id)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 8)
+                    }
+                    .onChange(of: controller.openThreadId) { _, nextId in
+                        if let nextId {
+                            withAnimation(DreamMotion.micro) {
+                                proxy.scrollTo(nextId, anchor: .center)
                             }
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 8)
                 }
             }
         }
@@ -109,50 +176,75 @@ struct ChannelSplitView: View {
 
     @ViewBuilder
     private var teamsGroupedList: some View {
-        let indexed = Array(controller.rows.enumerated()).map { (index: $0.offset, row: $0.element) }
-        let dms = indexed.filter { $0.row.channelOrWorkspace == nil }
-        let groups = indexed.filter { $0.row.channelOrWorkspace != nil }
+        let dms = controller.rows.filter { $0.recipientType != "channel" && $0.channelOrWorkspace == nil }
+        let groups = controller.rows.filter { $0.recipientType != "channel" && $0.channelOrWorkspace != nil }
+        let channels = controller.rows.filter { $0.recipientType == "channel" }
+        let sectionCount = [dms, groups, channels].filter { !$0.isEmpty }.count
 
-        if !dms.isEmpty && !groups.isEmpty {
-            railSectionHeader("DIRECT MESSAGES", count: dms.count)
-            ForEach(dms, id: \.row.id) { item in
-                splitCard(index: item.index, row: item.row)
+        if sectionCount > 1 {
+            if !dms.isEmpty {
+                collapsibleRailSection(id: "teams-dm", title: "DIRECT MESSAGES", items: dms)
             }
-            railSectionHeader("GROUP CHATS", count: groups.count)
-                .padding(.top, 8)
-            ForEach(groups, id: \.row.id) { item in
-                splitCard(index: item.index, row: item.row)
+            if !groups.isEmpty {
+                collapsibleRailSection(id: "teams-grp", title: "GROUP CHATS", items: groups)
+                    .padding(.top, dms.isEmpty ? 0 : 6)
+            }
+            if !channels.isEmpty {
+                collapsibleRailSection(id: "teams-ch", title: "CHANNELS", items: channels)
+                    .padding(.top, (dms.isEmpty && groups.isEmpty) ? 0 : 6)
             }
         } else {
-            ForEach(indexed, id: \.row.id) { item in
-                splitCard(index: item.index, row: item.row)
+            ForEach(controller.rows) { row in
+                splitCard(row: row)
+                    .id(row.id)
             }
         }
     }
 
-    private func railSectionHeader(_ title: String, count: Int) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(DreamFont.mono(9.5, weight: .medium))
-                .tracking(0.8)
-                .foregroundStyle(p.faint)
-            Text("\(count)")
-                .font(DreamFont.mono(9.5))
-                .monospacedDigit()
-                .foregroundStyle(p.faint.opacity(0.75))
-            Spacer()
+    private func collapsibleRailSection(id: String, title: String, items: [InboxRowSummary]) -> some View {
+        let collapsed = controller.collapsedInboxSections.contains(id)
+        return VStack(alignment: .leading, spacing: 2) {
+            Button {
+                withAnimation(DreamMotion.snappy) {
+                    controller.toggleInboxSectionCollapsed(id)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 7.5, weight: .semibold))
+                        .foregroundStyle(p.faint)
+                        .rotationEffect(.degrees(collapsed ? 0 : 90))
+                        .frame(width: 9)
+                    Text(title)
+                        .font(DreamFont.mono(9.5, weight: .medium))
+                        .tracking(0.8)
+                        .foregroundStyle(p.faint)
+                    Text("\(items.count)")
+                        .font(DreamFont.mono(9.5))
+                        .monospacedDigit()
+                        .foregroundStyle(p.faint)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
+                .padding(.bottom, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(DreamPressButtonStyle())
+
+            if !collapsed {
+                ForEach(items) { row in
+                    splitCard(row: row)
+                        .id(row.id)
+                }
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 4)
-        .padding(.bottom, 4)
     }
 
     private func compactBucketPill(_ bucket: InboxBucket, label: String, count: Int?) -> some View {
         let active = controller.activeBucket == bucket
         return Button {
-            withAnimation(DreamMotion.micro) {
-                controller.selectBucket(bucket)
-            }
+            controller.selectBucket(bucket)
         } label: {
             HStack(spacing: 4) {
                 Text(label)
@@ -161,12 +253,12 @@ struct ChannelSplitView: View {
                     .lineLimit(1)
                 if let count, count > 0 {
                     Text("\(count)")
-                        .font(DreamFont.sans(10.5))
+                        .font(DreamFont.sans(10.5, weight: active ? .medium : .regular))
                         .monospacedDigit()
                         .foregroundStyle(active ? p.accentText : p.faint)
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7.5)
             .frame(height: 24)
             .background(active ? p.appRaised : Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -176,23 +268,29 @@ struct ChannelSplitView: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DreamPressButtonStyle(scale: 0.97))
     }
 
-    private func splitCard(index: Int, row: InboxRowSummary) -> some View {
+    private func splitCard(row: InboxRowSummary) -> some View {
         ChannelSplitCard(
             row: row,
             isTeams: isTeams,
-            isSelected: controller.openThreadId == row.id || (controller.openThreadId == nil && index == controller.selectedRowIndex),
+            isSelected: controller.openThreadId == row.id || (controller.openThreadId == nil && controller.selectedThreadId == row.id),
             folderTag: controller.folder(for: row.folderId),
             folders: controller.folders,
             showHiddenReason: controller.activeBucket == .hidden,
             onSelect: {
-                controller.selectedRowIndex = index
+                controller.selectedThreadId = row.id
                 Task { await controller.openThread(id: row.id) }
             },
             onQuickLabel: {
                 controller.openQuickLabelPicker(for: row)
+            },
+            onSnooze: {
+                controller.openSnoozePicker(for: row)
+            },
+            onToggleUnread: {
+                Task { await controller.toggleUnread(threadId: row.id) }
             },
             onToggleStar: {
                 Task { await controller.toggleStar(threadId: row.id) }
@@ -222,7 +320,7 @@ struct ChannelSplitView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(controller.m365Auth.configuredURL.isEmpty
                  ? "Connect your MCP server to sync \(isTeams ? "Teams" : "Outlook")."
-                 : "Sign in with \(controller.m365Auth.serverName) to sync live \(isTeams ? "Teams chats" : "Outlook mail").")
+                 : "Sign in with \(controller.m365Auth.serverName) to sync live \(isTeams ? "Teams chats & channels" : "Outlook mail").")
                 .font(DreamFont.sans(12))
                 .foregroundStyle(p.dim)
             Button {
@@ -240,7 +338,7 @@ struct ChannelSplitView: View {
                     .background(p.primaryButtonBg)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DreamPressButtonStyle())
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -255,7 +353,9 @@ struct ChannelSplitView: View {
             Text(emptyHeading)
                 .font(DreamFont.sans(13.5, weight: .medium))
                 .foregroundStyle(p.text)
-            Text("Switch tabs above or press ⌘⇧R to sync.")
+            Text(isTeams
+                 ? "Switch tabs above, subscribe to Channels in Connections, or press ⌘⇧R."
+                 : "Switch tabs above or press ⌘⇧R to sync.")
                 .font(DreamFont.sans(12))
                 .foregroundStyle(p.faint)
                 .multilineTextAlignment(.center)
@@ -272,15 +372,44 @@ struct ChannelSplitView: View {
             ThreadDetailView(controller: controller, thread: thread, embeddedInSplit: true)
         } else {
             VStack(spacing: 12) {
-                SourceTile(source: channelSource, size: 32)
+                if controller.activeBucket == .needsYou && controller.rows.isEmpty && controller.m365Auth.signedIn {
+                    CopycatMark(size: 36)
+                } else {
+                    SourceTile(source: channelSource, size: 32)
+                }
                 Text(emptyHeading)
-                    .font(DreamFont.sans(15.5, weight: .medium))
+                    .font(DreamFont.sans(15.5, weight: .semibold))
                     .foregroundStyle(p.text)
                 Text(controller.rows.isEmpty
                      ? "Everything in \(isTeams ? "Teams" : "Outlook") \(controller.activeBucket.label.lowercased()) is clear."
                      : "Select a conversation on the left or press J / K to browse.")
                     .font(DreamFont.sans(12.5))
                     .foregroundStyle(p.faint)
+                if controller.rows.isEmpty {
+                    HStack(spacing: 8) {
+                        Button("New Message") { controller.openCompose() }
+                            .font(DreamFont.sans(12, weight: .medium))
+                            .foregroundStyle(p.primaryButtonFg)
+                            .padding(.horizontal, 12)
+                            .frame(height: 27)
+                            .background(p.primaryButtonBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            .buttonStyle(DreamPressButtonStyle())
+                        if isTeams {
+                            Button("Manage Channels") {
+                                controller.destination = .connections
+                            }
+                            .font(DreamFont.sans(12, weight: .medium))
+                            .foregroundStyle(p.dim)
+                            .padding(.horizontal, 11)
+                            .frame(height: 27)
+                            .background(p.wash)
+                            .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            .buttonStyle(DreamPressButtonStyle())
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -288,7 +417,7 @@ struct ChannelSplitView: View {
 
     private var emptyHeading: String {
         switch controller.activeBucket {
-        case .needsYou: return isTeams ? "No Teams chats awaiting reply" : "No Outlook mail awaiting reply"
+        case .needsYou: return isTeams ? "Teams is all clear" : "Outlook is all clear"
         case .inProgress: return "Nothing waiting on others"
         case .closed: return "No completed items"
         case .hidden: return "No muted items"
@@ -296,7 +425,7 @@ struct ChannelSplitView: View {
     }
 }
 
-/// Rich 2-line (Teams) / 3-line (Outlook) split-pane conversation card with inline hover actions & unread indicator.
+/// Rich 2-line (Teams) / 3-line (Outlook) split-pane conversation card with single-layer elevation & inline hover actions.
 private struct ChannelSplitCard: View {
     let row: InboxRowSummary
     let isTeams: Bool
@@ -306,6 +435,8 @@ private struct ChannelSplitCard: View {
     let showHiddenReason: Bool
     let onSelect: () -> Void
     let onQuickLabel: () -> Void
+    let onSnooze: () -> Void
+    let onToggleUnread: () -> Void
     let onToggleStar: () -> Void
     let onAssignFolder: (String?) -> Void
     let onStartNewFolder: () -> Void
@@ -316,6 +447,9 @@ private struct ChannelSplitCard: View {
     @Environment(\.dream) private var p
     @State private var hovered = false
 
+    private var isChannel: Bool { isTeams && row.recipientType == "channel" }
+    private var isGroupChat: Bool { isTeams && !isChannel && row.channelOrWorkspace != nil }
+
     private var primaryName: String {
         if isTeams, let ch = row.channelOrWorkspace, !ch.isEmpty {
             return ch
@@ -323,16 +457,18 @@ private struct ChannelSplitCard: View {
         return row.senderName
     }
 
-    private var isGroupChat: Bool {
-        isTeams && row.channelOrWorkspace != nil
-    }
-
     var body: some View {
         Button(action: onSelect) {
             HStack(alignment: .top, spacing: 10) {
-                // Avatar or Group Chat badge with crisp unread dot
                 ZStack(alignment: .topTrailing) {
-                    if isGroupChat {
+                    if isChannel {
+                        Image(systemName: "number")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(p.brandTeams)
+                            .frame(width: 28, height: 28)
+                            .background(p.brandTeams.opacity(p.isDark ? 0.20 : 0.11))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else if isGroupChat {
                         Image(systemName: "person.2.fill")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(p.brandTeams)
@@ -354,14 +490,18 @@ private struct ChannelSplitCard: View {
                 .padding(.top, 1)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    // Row 1: Sender / Chat name + timestamp (or hover quick icons)
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Text(primaryName)
                             .font(DreamFont.sans(13, weight: (row.isUnread || row.replyState == .needsYourReply) ? .semibold : .medium))
                             .foregroundStyle(p.text)
                             .lineLimit(1)
                             .truncationMode(.tail)
 
+                        if row.hasAttachments && !hovered {
+                            Image(systemName: "paperclip")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(p.faint)
+                        }
                         if row.isStarred && !hovered {
                             Image(systemName: "star.fill")
                                 .font(.system(size: 9.5))
@@ -373,7 +513,7 @@ private struct ChannelSplitCard: View {
                         if hovered {
                             HStack(spacing: 3) {
                                 miniIcon("tag", active: row.folderId != nil, help: "Label (F)", action: onQuickLabel)
-                                miniIcon(row.isStarred ? "star.fill" : "star", active: row.isStarred, color: Color(hex: 0xD99018), help: "Star (S)", action: onToggleStar)
+                                miniIcon("clock", active: row.snoozeUntil != nil, help: "Snooze (H)", action: onSnooze)
                                 miniIcon("checkmark", active: false, help: "Done (E)", action: onMarkDone)
                             }
                         } else {
@@ -384,8 +524,12 @@ private struct ChannelSplitCard: View {
                         }
                     }
 
-                    // Row 2: Subject line (for Outlook)
-                    if !isTeams {
+                    if isChannel, let team = row.projectName {
+                        Text(team)
+                            .font(DreamFont.sans(11))
+                            .foregroundStyle(p.faint)
+                            .lineLimit(1)
+                    } else if !isTeams {
                         Text(row.title)
                             .font(DreamFont.sans(12.5, weight: row.isUnread ? .medium : .regular))
                             .foregroundStyle(row.isUnread ? p.text : p.dim)
@@ -393,7 +537,6 @@ private struct ChannelSplitCard: View {
                             .truncationMode(.tail)
                     }
 
-                    // Row 3: Clean preview line + badges
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         if row.replyState == .youReplied {
                             Image(systemName: "arrowshape.turn.up.left")
@@ -407,8 +550,8 @@ private struct ChannelSplitCard: View {
                             .truncationMode(.tail)
                     }
 
-                    // Optional pill strip (Mentioned / Label / Hidden reason)
-                    if row.whyBadge == "Mentioned" || folderTag != nil || (showHiddenReason && row.hiddenReason != nil) {
+                    let hasSnooze = (row.snoozeUntil.map { $0 > Date() } ?? false)
+                    if row.whyBadge == "Mentioned" || folderTag != nil || hasSnooze || row.linkedThreadId != nil || (showHiddenReason && row.hiddenReason != nil) {
                         HStack(spacing: 5) {
                             if row.whyBadge == "Mentioned" {
                                 Text("Mentioned")
@@ -418,6 +561,28 @@ private struct ChannelSplitCard: View {
                                     .frame(height: 17)
                                     .background(p.accentSoft)
                                     .clipShape(Capsule())
+                            }
+                            if let snooze = row.snoozeUntil, snooze > Date() {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "clock").font(.system(size: 8.5))
+                                    Text(SnoozePreset.shortWakeLabel(for: snooze)).font(DreamFont.sans(10, weight: .medium))
+                                }
+                                .foregroundStyle(p.accentText)
+                                .padding(.horizontal, 6)
+                                .frame(height: 17)
+                                .background(p.accentSoft)
+                                .clipShape(Capsule())
+                            }
+                            if row.linkedThreadId != nil {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.triangle.branch").font(.system(size: 8.5))
+                                    Text("Agent").font(DreamFont.sans(10, weight: .medium))
+                                }
+                                .foregroundStyle(p.accentText)
+                                .padding(.horizontal, 6)
+                                .frame(height: 17)
+                                .background(p.accentSoft)
+                                .clipShape(Capsule())
                             }
                             if let folderTag {
                                 HStack(spacing: 4) {
@@ -456,10 +621,9 @@ private struct ChannelSplitCard: View {
                 RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                     .strokeBorder(isSelected ? p.lineStrong : Color.clear, lineWidth: 1)
             )
-            .shadow(color: isSelected && !p.isDark ? p.cardShadow.opacity(0.35) : .clear, radius: 4, x: 0, y: 1)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DreamPressButtonStyle(scale: 0.99))
         .onHover { hovered = $0 }
         .contextMenu {
             if showHiddenReason {
@@ -467,6 +631,8 @@ private struct ChannelSplitCard: View {
                 Divider()
             }
             Button("Quick label… (F)", action: onQuickLabel)
+            Button("Snooze until… (H)", action: onSnooze)
+            Button(row.isUnread ? "Mark as read (U)" : "Mark as unread (U)", action: onToggleUnread)
             Button(row.isStarred ? "Remove star" : "Star (S)", action: onToggleStar)
             Menu("Move to label") {
                 ForEach(folders) { folder in
@@ -489,7 +655,7 @@ private struct ChannelSplitCard: View {
             }
             Divider()
             Button("Mark done (E)", action: onMarkDone)
-            Button("Mute / Later (L)", action: onMute)
+            Button("Mute (L)", action: onMute)
         }
     }
 
@@ -503,7 +669,7 @@ private struct ChannelSplitCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(p.line, lineWidth: 1))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DreamPressButtonStyle(scale: 0.92))
         .help(help)
     }
 }

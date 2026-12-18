@@ -16,14 +16,67 @@ private enum CopycatBrandAsset {
     }()
 }
 
-/// Geometric cat head shape shared by CopycatMark (primary + twin-copy echo).
+/// Tactile press button style (Emil Kowalski `scale(0.97)` on press, strong ease-out, Reduce Motion aware).
+struct DreamPressButtonStyle: ButtonStyle {
+    var scale: CGFloat = 0.97
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1.0)
+            .opacity(configuration.isPressed ? 0.90 : 1.0)
+            .animation(reduceMotion ? nil : DreamMotion.micro, value: configuration.isPressed)
+    }
+}
+
+/// Authentic macOS behind-window translucent sidebar vibrancy (Linear / Apple Mail / Things framing).
+struct NativeSidebarVibrancy: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .sidebar
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        if nsView.material != material {
+            nsView.material = material
+        }
+    }
+}
+
+/// Crisp high-contrast vermilion arc spinner (replaces low-contrast native grey mini ProgressView in Dark Mode).
+struct CopycatSpinner: View {
+    var size: CGFloat = 12
+    @Environment(\.dream) private var p
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var rotating = false
+
+    var body: some View {
+        Circle()
+            .trim(from: 0.08, to: 0.78)
+            .stroke(p.accent, style: StrokeStyle(lineWidth: max(1.4, size * 0.14), lineCap: .round))
+            .frame(width: size, height: size)
+            .rotationEffect(.degrees(rotating ? 360 : 0))
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.linear(duration: 0.72).repeatForever(autoreverses: false)) {
+                    rotating = true
+                }
+            }
+    }
+}
+
+/// Geometric cat head shape fallback for CopycatMark.
 private struct CopycatHeadShape: Shape {
     func path(in rect: CGRect) -> Path {
         let w = rect.width
         let h = rect.height
         let cx = rect.midX
         let cy = rect.midY
-        // Y-down SwiftUI coordinates mapped from normalized [-0.5...0.5]
         func pt(_ nx: CGFloat, _ ny: CGFloat) -> CGPoint {
             CGPoint(x: cx + nx * w, y: cy - ny * h)
         }
@@ -62,56 +115,15 @@ struct CopycatMark: View {
                 )
                 .accessibilityHidden(true)
         } else {
-            let head = size * 0.86
-            ZStack {
-                CopycatHeadShape()
-                    .fill(p.accent.opacity(p.isDark ? 0.28 : 0.22))
-                    .overlay(
-                        CopycatHeadShape()
-                            .stroke(p.accent.opacity(0.65), lineWidth: max(0.75, size * 0.045))
-                    )
-                    .frame(width: head * 0.94, height: head * 0.94)
-                    .offset(x: size * 0.13, y: -size * 0.09)
-
-                ZStack {
-                    CopycatHeadShape()
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(hex: 0xFF7B33), p.accent, Color(hex: 0xD64A0E)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: max(2.4, head * 0.19), height: max(2.4, head * 0.19))
-                        .overlay(
-                            Circle()
-                                .fill(Color(hex: 0x16171B))
-                                .frame(width: max(1.3, head * 0.115), height: max(1.3, head * 0.115))
-                                .offset(x: head * 0.015)
-                        )
-                        .offset(x: -head * 0.165, y: -head * 0.02)
-                    Path { path in
-                        let w = head * 0.19
-                        let h = head * 0.09
-                        path.move(to: CGPoint(x: 0, y: h))
-                        path.addQuadCurve(to: CGPoint(x: w, y: h), control: CGPoint(x: w * 0.5, y: 0))
-                    }
-                    .stroke(Color(hex: 0x16171B), style: StrokeStyle(lineWidth: max(1.15, head * 0.075), lineCap: .round))
-                    .frame(width: head * 0.19, height: head * 0.10)
-                    .offset(x: head * 0.17, y: -head * 0.025)
-                }
-                .frame(width: head, height: head)
-                .offset(x: -size * 0.06, y: size * 0.05)
-            }
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
+            CopycatHeadShape()
+                .fill(p.accent.gradient)
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
         }
     }
 }
 
-/// 22x22 rounded-6 source tile (Dream `.ha-logo`).
+/// 20-22pt rounded source tile with consistent stroke and color vocabulary.
 struct SourceTile: View {
     let source: SourceKind
     var harness: AgentHarness? = nil
@@ -160,13 +172,7 @@ struct SourceTile: View {
     }
 }
 
-/// 12x12 Dream `.gl` status glyph:
-/// - waiting: solid vermilion
-/// - working: half-filled vermilion + 1.6s breathing pulse
-/// - blocked: hollow vermilion ring
-/// - later: dashed faint circle
-/// - queued: hollow faint ring
-/// - done: solid faint circle
+/// Semantic agent status glyph (properly resets pulse when state transitions).
 struct StatusGlyph: View {
     let state: AgentRunState
     var size: CGFloat = 11
@@ -184,10 +190,11 @@ struct StatusGlyph: View {
                 HalfCircleRight()
                     .fill(p.accent)
                     .padding(1.5)
-                    .opacity(breathing ? 0.42 : 1.0)
+                    .opacity(breathing ? 0.38 : 1.0)
                     .onAppear {
+                        breathing = false
                         guard !reduceMotion else { return }
-                        withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
+                        withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
                             breathing = true
                         }
                     }
@@ -202,6 +209,7 @@ struct StatusGlyph: View {
             }
         }
         .frame(width: size, height: size)
+        .id(state)
     }
 }
 
@@ -242,7 +250,7 @@ struct KeycapBadge: View {
     }
 }
 
-/// Deterministic pastel circular initials avatar (20–26pt).
+/// Deterministic pastel circular initials avatar.
 struct AvatarCircle: View {
     let name: String
     var isUser: Bool = false
@@ -287,10 +295,12 @@ struct AvatarCircle: View {
     }
 }
 
-/// Small circular icon button with hover affordance.
+/// Small circular icon button with tactile press + hover affordance.
 struct CircleActionButton: View {
     let icon: String
     let tooltip: String
+    var isActive: Bool = false
+    var activeColor: Color? = nil
     let action: () -> Void
     @Environment(\.dream) private var p
     @State private var hovered = false
@@ -298,18 +308,262 @@ struct CircleActionButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(hovered ? p.text : p.dim)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(isActive ? (activeColor ?? p.accent) : (hovered ? p.text : p.dim))
                 .frame(width: 27, height: 27)
-                .background(hovered ? p.washStrong : Color.clear)
+                .background(hovered ? p.washStrong : (isActive ? p.wash : Color.clear))
                 .clipShape(Circle())
                 .overlay(Circle().strokeBorder(hovered ? p.lineStrong : p.line, lineWidth: 1))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DreamPressButtonStyle(scale: 0.94))
         .onHover { isHovering in
             withAnimation(DreamMotion.micro) { hovered = isHovering }
         }
         .help(tooltip)
         .accessibilityLabel(tooltip)
+    }
+}
+
+/// Rich message prose renderer supporting:
+/// - Clickable Markdown & bare HTTP(S) URLs (opening in default browser)
+/// - Inline Markdown (**bold**, *italic*, `code`)
+/// - Fenced code blocks (` ```lang ... ``` `) with 1-click Copy button
+/// - Collapsible Outlook quoted-reply chains (`On ... wrote:` / `-----Original Message-----`)
+struct RichMessageBodyView: View {
+    let rawText: String
+    var fontSize: CGFloat = 13.5
+    var lineSpacing: CGFloat = 4.8
+    var collapseQuotes: Bool = false
+
+    @Environment(\.dream) private var p
+    @State private var showQuoted = false
+
+    private enum Block: Identifiable {
+        case prose(id: Int, text: String)
+        case code(id: Int, language: String?, code: String)
+
+        var id: Int {
+            switch self {
+            case .prose(let id, _), .code(let id, _, _): id
+            }
+        }
+    }
+
+    var body: some View {
+        let split = collapseQuotes ? Self.splitQuotedReply(rawText) : (main: rawText, quoted: nil)
+        let mainBlocks = Self.parseBlocks(split.main)
+
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(mainBlocks) { block in
+                switch block {
+                case .prose(_, let text):
+                    Text(Self.attributedProse(text, linkColor: p.accentText))
+                        .font(DreamFont.sans(fontSize))
+                        .lineSpacing(lineSpacing)
+                        .foregroundStyle(p.text.opacity(0.93))
+                        .tint(p.accentText)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case .code(_, let lang, let code):
+                    CodeBlockCard(language: lang, code: code)
+                }
+            }
+
+            if let quoted = split.quoted, !quoted.isEmpty {
+                Button {
+                    withAnimation(DreamMotion.snappy) { showQuoted.toggle() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10, weight: .bold))
+                        Text(showQuoted ? "Hide quoted text" : "Show quoted text")
+                            .font(DreamFont.sans(11.5, weight: .medium))
+                    }
+                    .foregroundStyle(p.dim)
+                    .padding(.horizontal, 9)
+                    .frame(height: 23)
+                    .background(p.wash)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(DreamPressButtonStyle())
+
+                if showQuoted {
+                    Text(quoted)
+                        .font(DreamFont.sans(12.5))
+                        .lineSpacing(4)
+                        .foregroundStyle(p.faint)
+                        .textSelection(.enabled)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(p.appSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.lineSubtle, lineWidth: 1))
+                }
+            }
+        }
+    }
+
+    private static func splitQuotedReply(_ text: String) -> (main: String, quoted: String?) {
+        let patterns = [
+            "(?m)^-{3,}\\s*Original Message\\s*-{3,}",
+            "(?m)^On\\s.+wrote:\\s*$",
+            "(?m)^From:\\s+.+\\nSent:\\s+.+",
+            "(?m)^Von:\\s+.+\\nGesendet:\\s+.+"
+        ]
+        var earliest: String.Index? = nil
+        for pattern in patterns {
+            if let r = text.range(of: pattern, options: .regularExpression) {
+                if earliest == nil || r.lowerBound < earliest! {
+                    earliest = r.lowerBound
+                }
+            }
+        }
+        guard let cut = earliest, cut > text.startIndex else {
+            return (text, nil)
+        }
+        let mainPart = String(text[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let quotedPart = String(text[cut...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !mainPart.isEmpty else { return (text, nil) }
+        return (mainPart, quotedPart)
+    }
+
+    private static func parseBlocks(_ text: String) -> [Block] {
+        var blocks: [Block] = []
+        let lines = text.components(separatedBy: .newlines)
+        var proseLines: [String] = []
+        var codeLines: [String] = []
+        var codeLang: String? = nil
+        var inCode = false
+        var idx = 0
+
+        func flushProse() {
+            let joined = proseLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                blocks.append(.prose(id: idx, text: joined))
+                idx += 1
+            }
+            proseLines.removeAll(keepingCapacity: true)
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCode {
+                    blocks.append(.code(id: idx, language: codeLang, code: codeLines.joined(separator: "\n")))
+                    idx += 1
+                    codeLines.removeAll(keepingCapacity: true)
+                    codeLang = nil
+                    inCode = false
+                } else {
+                    flushProse()
+                    let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    codeLang = lang.isEmpty ? nil : lang
+                    inCode = true
+                }
+            } else if inCode {
+                codeLines.append(line)
+            } else {
+                proseLines.append(line)
+            }
+        }
+        if inCode && !codeLines.isEmpty {
+            blocks.append(.code(id: idx, language: codeLang, code: codeLines.joined(separator: "\n")))
+        } else {
+            flushProse()
+        }
+        return blocks
+    }
+
+    private static func attributedProse(_ text: String, linkColor: Color) -> AttributedString {
+        // Parse inline markdown (bold, italic, inline code, [label](url)) while preserving single newlines
+        var attr: AttributedString
+        if let parsed = try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace,
+                failurePolicy: .returnPartiallyParsedIfPossible
+            )
+        ) {
+            attr = parsed
+        } else {
+            attr = AttributedString(text)
+        }
+
+        // Auto-link bare http(s):// URLs that weren't already markdown links
+        let plain = String(attr.characters)
+        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+            let ns = plain as NSString
+            let matches = detector.matches(in: plain, range: NSRange(location: 0, length: ns.length))
+            for m in matches {
+                guard let url = m.url, (url.scheme == "https" || url.scheme == "http"),
+                      let strRange = Range(m.range, in: plain),
+                      let lower = AttributedString.Index(strRange.lowerBound, within: attr),
+                      let upper = AttributedString.Index(strRange.upperBound, within: attr) else {
+                    continue
+                }
+                if attr[lower..<upper].link == nil {
+                    attr[lower..<upper].link = url
+                }
+            }
+        }
+
+        // Style all links subtly and unmistakably
+        for run in attr.runs where run.link != nil {
+            attr[run.range].foregroundColor = linkColor
+            attr[run.range].underlineStyle = .single
+        }
+        return attr
+    }
+}
+
+private struct CodeBlockCard: View {
+    let language: String?
+    let code: String
+    @Environment(\.dream) private var p
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language?.uppercased() ?? "CODE")
+                    .font(DreamFont.mono(9.5, weight: .medium))
+                    .tracking(0.7)
+                    .foregroundStyle(Color(hex: 0x969BA4))
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(code, forType: .string)
+                    copied = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        await MainActor.run { copied = false }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 9.5))
+                        Text(copied ? "Copied" : "Copy")
+                            .font(DreamFont.sans(11))
+                    }
+                    .foregroundStyle(copied ? Color(hex: 0x7BC47F) : Color(hex: 0xC1C5CC))
+                }
+                .buttonStyle(DreamPressButtonStyle())
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(Color(hex: 0x1D1F24))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(DreamFont.mono(11.5))
+                    .lineSpacing(4)
+                    .foregroundStyle(Color(hex: 0xEDEEF0))
+                    .textSelection(.enabled)
+                    .padding(12)
+            }
+            .background(Color(hex: 0x15171B))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.line, lineWidth: 1))
     }
 }

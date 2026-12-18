@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import SingleWorkspaceCore
 
@@ -291,21 +292,153 @@ struct CoreTests {
         #expect(parsedTOML[0].name == "company-chat")
         #expect(parsedTOML[0].url == "https://chat.company.example.com/mcp")
 
-        // Outlook HTML body cleaner strips <head>, <style>, comments, CAUTION banners, and decodes entities
+        // Outlook HTML body cleaner strips <head>, <style>, comments, CAUTION banners, preserves clickable links, and decodes entities
         let rawHTML = """
         <html><head><style><!-- body { font-family: Arial; } --></style></head>
         <body>
         <div>CAUTION: Do not click links or open attachments unless you recognize the sender.</div>
-        <p>Hi Jordan &#8212; can we ship the OAuth fix today&#63;</p>
+        <p>Hi Jordan &#8212; can we ship the <a href="https://github.com/acme/api/pull/42">OAuth PR #42</a> today&#63;</p>
         <ul><li>EU-West &lt; 90ms</li><li>Zero regressions &copy; 2026</li></ul>
         </body></html>
         """
         let cleanProse = M365MCPClient.stripHTML(rawHTML)
         #expect(!cleanProse.contains("font-family"))
         #expect(!cleanProse.contains("CAUTION:"))
-        #expect(cleanProse.contains("Hi Jordan — can we ship the OAuth fix today?"))
+        #expect(cleanProse.contains("[OAuth PR #42](https://github.com/acme/api/pull/42)"))
         #expect(cleanProse.contains("• EU-West < 90ms"))
         #expect(cleanProse.contains("© 2026"))
+
+        // Outlook To/CC/Attachments extraction
+        let richMail: [String: Any] = [
+            "id": "m-rich",
+            "subject": "Q4 Budget",
+            "bodyPreview": "Attached deck",
+            "isRead": false,
+            "hasAttachments": true,
+            "receivedDateTime": "2026-12-18T11:45:00Z",
+            "from": ["emailAddress": ["name": "Alex Rivera", "address": "alex@acme.example.com"]],
+            "toRecipients": [["emailAddress": ["name": "Jordan Lee", "address": "jordan@acme.example.com"]]],
+            "ccRecipients": [["emailAddress": ["name": "Maya Chen", "address": "maya@acme.example.com"]]]
+        ]
+        let richThread = M365MCPClient.buildOutlookThread(rawMail: richMail, myEmail: "jordan@acme.example.com")
+        #expect(richThread?.summary.hasAttachments == true)
+        #expect(richThread?.summary.toRecipientsSummary == "Jordan Lee")
+        #expect(richThread?.summary.ccRecipientsSummary == "Maya Chen")
+
+        // Teams Channel thread builder surfaces @mentions into Needs reply with `#channel` label
+        let ch = TeamsChannelDescriptor(teamId: "t1", teamName: "Platform", channelId: "c1", displayName: "release-ops")
+        let chMsgs: [[String: Any]] = [
+            ["id": "cm1", "from": ["user": ["id": "u2", "displayName": "Sam Patel"]], "createdDateTime": "2026-12-18T12:00:00Z", "readableText": "@Jordan can we cut 0.4.0 today?"]
+        ]
+        let chThread = M365MCPClient.buildTeamsChannelThread(channel: ch, rawMessages: chMsgs, myUserId: "me", myDisplayName: "Jordan Lee")
+        #expect(chThread?.summary.bucket == .needsYou)
+        #expect(chThread?.summary.channelOrWorkspace == "#release-ops")
+        #expect(chThread?.summary.recipientType == "channel")
+    }
+
+    @Test("SQLite non-destructive pruning, read-state preservation, time-based Snooze wake-up, and Agent Handoff linking")
+    func sqliteTrustAndRetentionGates() async throws {
+        let db = try LocalDatabase(path: ":memory:")
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let starredMail = ThreadDetail(
+            summary: InboxRowSummary(id: "outlook-live-star", source: .outlook, scope: .work, bucket: .needsYou, priority: .high, isUnread: true, senderName: "Alex", title: "Important", preview: "Keep me", updatedAt: t0),
+            whereLabel: "Outlook",
+            messages: []
+        )
+        let normalMail = ThreadDetail(
+            summary: InboxRowSummary(id: "outlook-live-old", source: .outlook, scope: .work, bucket: .needsYou, priority: .medium, isUnread: true, senderName: "Bob", title: "Old", preview: "Prune me", updatedAt: t0),
+            whereLabel: "Outlook",
+            messages: []
+        )
+        let orcaAgent = ThreadDetail(
+            summary: InboxRowSummary(id: "orca-pane-1", source: .orca, scope: .work, bucket: .inProgress, priority: .high, isUnread: false, senderName: "Claude", projectName: "api-gateway", title: "Investigate bug", preview: "Working", agentHarness: .claude, agentState: .working, updatedAt: t0),
+            whereLabel: "api-gateway",
+            messages: []
+        )
+
+        try await db.upsertThreads([starredMail, normalMail, orcaAgent], preserveUserBucket: false, pruneSource: nil)
+        try await db.setStarred(threadId: "outlook-live-star", isStarred: true)
+        try await db.markRead(threadId: "outlook-live-star")
+        try await db.linkThreads(humanThreadId: "outlook-live-star", agentThreadId: "orca-pane-1")
+
+        // Re-sync with an empty Outlook batch + pruneSource: starred thread MUST survive, unstarred old mail prunes
+        try await db.upsertThreads([], preserveUserBucket: true, pruneSource: .outlook)
+        let survived = try await db.fetchThreadDetail(id: "outlook-live-star")
+        #expect(survived != nil)
+        #expect(survived?.summary.isStarred == true)
+        #expect(survived?.summary.linkedThreadId == "orca-pane-1")
+        #expect(try await db.fetchThreadDetail(id: "outlook-live-old") == nil)
+
+        // Re-syncing unchanged timestamp MUST NOT resurrect isUnread back to true!
+        try await db.upsertThreads([starredMail], preserveUserBucket: true, pruneSource: nil)
+        #expect(try await db.fetchThreadDetail(id: "outlook-live-star")?.summary.isUnread == false)
+
+        // Time-based Snooze wake-up: past due wakes to needsYou + unread; future stays inProgress
+        try await db.snoozeThread(threadId: "outlook-live-star", until: Date().addingTimeInterval(-60))
+        let woken = try await db.wakeDueSnoozedThreads(now: Date())
+        #expect(woken == ["outlook-live-star"])
+        let afterWake = try await db.fetchThreadDetail(id: "outlook-live-star")
+        #expect(afterWake?.summary.bucket == .needsYou)
+        #expect(afterWake?.summary.isUnread == true)
+        #expect(afterWake?.summary.snoozeUntil == nil)
+    }
+
+    @Test("SQLite cleanly upgrades legacy v0.3 schema on disk without losing rows")
+    func legacySchemaUpgradeOnDisk() async throws {
+        let tmpPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("copycat-legacy-upgrade-\(UUID().uuidString).sqlite").path
+        defer {
+            try? FileManager.default.removeItem(atPath: tmpPath)
+            try? FileManager.default.removeItem(atPath: tmpPath + "-wal")
+            try? FileManager.default.removeItem(atPath: tmpPath + "-shm")
+        }
+
+        // Create a real legacy v0.3 SQLite DB missing snooze_until / linked_thread_id / folder_id / etc.
+        var rawDB: OpaquePointer?
+        #expect(sqlite3_open_v2(tmpPath, &rawDB, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        let legacyDDL = """
+        CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            priority INTEGER NOT NULL,
+            is_unread INTEGER NOT NULL,
+            sender_name TEXT NOT NULL,
+            channel_or_workspace TEXT,
+            title TEXT NOT NULL,
+            preview TEXT NOT NULL,
+            where_label TEXT NOT NULL,
+            why_badge TEXT,
+            hidden_reason TEXT,
+            agent_harness TEXT,
+            agent_state TEXT,
+            status_callout TEXT,
+            agent_ask_title TEXT,
+            agent_ask_body TEXT,
+            draft_recipient_label TEXT,
+            drafted_reply TEXT,
+            options_prompt TEXT,
+            raw_terminal_tail TEXT,
+            orca_workspace_id TEXT,
+            orca_terminal_id TEXT,
+            branch_name TEXT,
+            updated_at REAL NOT NULL
+        );
+        INSERT INTO threads (id, source, scope, bucket, priority, is_unread, sender_name, title, preview, where_label, updated_at)
+        VALUES ('teams-live-legacy', 'teams', 'work', 'needsYou', 3, 1, 'Maya Chen', 'Legacy thread', 'Still here', 'Teams', 1760000000);
+        """
+        #expect(sqlite3_exec(rawDB, legacyDDL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        // Opening with LocalDatabase MUST upgrade cleanly and preserve the legacy row
+        let upgraded = try LocalDatabase(path: tmpPath)
+        let row = try await upgraded.fetchThreadDetail(id: "teams-live-legacy")
+        #expect(row != nil)
+        #expect(row?.summary.senderName == "Maya Chen")
+        try await upgraded.snoozeThread(threadId: "teams-live-legacy", until: Date().addingTimeInterval(3600))
+        #expect(try await upgraded.fetchThreadDetail(id: "teams-live-legacy")?.summary.snoozeUntil != nil)
     }
 
     @Test("Outbox 5-second undo cancels before delivery AND failed delivery never reports dispatched")

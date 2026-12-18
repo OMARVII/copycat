@@ -9,6 +9,7 @@ import SwiftUI
 struct InboxListView: View {
     @Bindable var controller: WorkspaceController
     @Environment(\.dream) private var p
+    @FocusState private var filterFocused: Bool
 
     private var isViewingCustomCollection: Bool {
         controller.destination == .inbox && (controller.starredOnlyFilter || controller.activeFolder != nil)
@@ -22,12 +23,20 @@ struct InboxListView: View {
         VStack(spacing: 0) {
             topHeader
             tabAndFilterBar
+            if controller.inlineFilterActive {
+                inlineFilterBar
+            }
             if !controller.m365Auth.signedIn && (controller.destination == .teams || controller.destination == .outlook || isAllInboxRoot) {
                 m365ConnectBanner
             }
             rowsContent
         }
         .background(p.appBg)
+        .onChange(of: controller.inlineFilterActive) { _, active in
+            if active {
+                DispatchQueue.main.async { filterFocused = true }
+            }
+        }
     }
 
     // MARK: - Top Header
@@ -58,15 +67,35 @@ struct InboxListView: View {
             }
 
             Button {
-                Task { await controller.syncAllNow() }
+                controller.toggleInlineFilter()
             } label: {
-                Image(systemName: "arrow.clockwise")
+                Image(systemName: "line.3.horizontal.decrease")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(controller.isSyncing ? p.accent : p.faint)
+                    .foregroundStyle((controller.inlineFilterActive || controller.unreadOnlyFilter) ? p.accent : p.faint)
                     .frame(width: 28, height: 28)
+                    .background((controller.inlineFilterActive || controller.unreadOnlyFilter) ? p.accentSoft : Color.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DreamPressButtonStyle(scale: 0.94))
+            .help("Filter list (/)")
+
+            Button {
+                Task { await controller.syncAllNow() }
+            } label: {
+                Group {
+                    if controller.isSyncing {
+                        CopycatSpinner(size: 12)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.faint)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(DreamPressButtonStyle(scale: 0.94))
             .help(controller.lastSyncedAt.map { "Last synced \(RelativeTimeFormatter.shortAge(from: $0)) ago (⌘⇧R)" } ?? "Sync workspace (⌘⇧R)")
         }
         .frame(height: 52)
@@ -118,10 +147,13 @@ struct InboxListView: View {
                     .tracking(-0.2)
                     .foregroundStyle(p.text)
 
+                let tCount = controller.countForSource(.teams)
+                let oCount = controller.countForSource(.outlook)
+                let aCount = controller.countForSource(.orca)
                 let summaryParts: [String] = [
-                    controller.teamsNeedsReplyCount > 0 ? "\(controller.teamsNeedsReplyCount) Teams" : nil,
-                    controller.outlookNeedsReplyCount > 0 ? "\(controller.outlookNeedsReplyCount) Outlook" : nil,
-                    controller.activeOrcaAttentionCount > 0 ? "\(controller.activeOrcaAttentionCount) Agents" : nil
+                    tCount > 0 ? "\(tCount) Teams" : nil,
+                    oCount > 0 ? "\(oCount) Outlook" : nil,
+                    aCount > 0 ? "\(aCount) Agents" : nil
                 ].compactMap { $0 }
                 if !summaryParts.isEmpty {
                     Text(summaryParts.joined(separator: " · "))
@@ -131,6 +163,51 @@ struct InboxListView: View {
                 }
             }
         }
+    }
+
+    private var inlineFilterBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5))
+                .foregroundStyle(p.faint)
+            TextField("Filter by sender, subject, channel, or project…", text: $controller.inlineFilterQuery)
+                .textFieldStyle(.plain)
+                .font(DreamFont.sans(12.5))
+                .foregroundStyle(p.text)
+                .focused($filterFocused)
+                .onChange(of: controller.inlineFilterQuery) { _, _ in
+                    controller.applyLocalFilter()
+                }
+
+            Button {
+                controller.unreadOnlyFilter.toggle()
+                controller.applyLocalFilter()
+            } label: {
+                Text("Unread")
+                    .font(DreamFont.sans(11.5, weight: controller.unreadOnlyFilter ? .medium : .regular))
+                    .foregroundStyle(controller.unreadOnlyFilter ? p.accentText : p.dim)
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(controller.unreadOnlyFilter ? p.accentSoft : p.wash)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(DreamPressButtonStyle())
+
+            Button {
+                controller.toggleInlineFilter()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(p.faint)
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(DreamPressButtonStyle())
+            .help("Clear filter (Esc)")
+        }
+        .padding(.horizontal, 20)
+        .frame(height: 36)
+        .background(p.appSurface.opacity(0.65))
+        .overlay(alignment: .bottom) { Rectangle().fill(p.line).frame(height: 1) }
     }
 
     private var groupingModeToggle: some View {
@@ -379,26 +456,37 @@ struct InboxListView: View {
             if controller.rows.isEmpty {
                 emptyState
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if let sections = structuredSections {
-                            ForEach(sections) { section in
-                                sectionHeader(section)
-                                if !controller.collapsedInboxSections.contains(section.id) {
-                                    ForEach(section.items, id: \.row.id) { item in
-                                        rowItemView(index: item.index, row: item.row)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            if let sections = structuredSections {
+                                ForEach(sections) { section in
+                                    sectionHeader(section)
+                                    if !controller.collapsedInboxSections.contains(section.id) {
+                                        ForEach(section.items, id: \.row.id) { item in
+                                            rowItemView(row: item.row)
+                                                .id(item.row.id)
+                                        }
                                     }
                                 }
+                            } else {
+                                ForEach(controller.rows) { row in
+                                    rowItemView(row: row)
+                                        .id(row.id)
+                                }
                             }
-                        } else {
-                            ForEach(Array(controller.rows.enumerated()), id: \.element.id) { index, row in
-                                rowItemView(index: index, row: row)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 4)
+                        .padding(.bottom, 24)
+                    }
+                    .onChange(of: controller.selectedThreadId) { _, nextId in
+                        if let nextId {
+                            withAnimation(DreamMotion.micro) {
+                                proxy.scrollTo(nextId, anchor: .center)
                             }
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.top, 4)
-                    .padding(.bottom, 24)
                 }
             }
         }
@@ -414,9 +502,10 @@ struct InboxListView: View {
                 }
             } label: {
                 HStack(spacing: 7) {
-                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                    Image(systemName: "chevron.right")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(p.faint)
+                        .rotationEffect(.degrees(collapsed ? 0 : 90))
                         .frame(width: 10)
                     if let src = section.source {
                         SourceTile(source: src, harness: src == .orca ? .antigravity : nil, size: 15)
@@ -466,27 +555,32 @@ struct InboxListView: View {
         .padding(.bottom, 6)
     }
 
-    private func rowItemView(index: Int, row: InboxRowSummary) -> some View {
+    private func rowItemView(row: InboxRowSummary) -> some View {
         InboxRowView(
             row: row,
             folderTag: isViewingCustomCollection ? nil : controller.folder(for: row.folderId),
             folders: controller.folders,
-            isSelected: index == controller.selectedRowIndex,
+            isSelected: controller.selectedThreadId == row.id,
             showHiddenReason: !isViewingCustomCollection && controller.activeBucket == .hidden,
             onOpen: {
-                controller.selectedRowIndex = index
+                controller.selectedThreadId = row.id
                 if row.source == .orca {
-                    controller.destination = .agents
-                    controller.orcaViewMode = .agentChats
-                    controller.selectedOrcaSessionId = row.id
+                    controller.jumpToThread(id: row.id)
+                } else {
+                    Task { await controller.openThread(id: row.id) }
                 }
-                Task { await controller.openThread(id: row.id) }
             },
             onPromote: {
                 Task { await controller.promoteToNeedsYou(threadId: row.id) }
             },
             onQuickLabel: {
                 controller.openQuickLabelPicker(for: row)
+            },
+            onSnooze: {
+                controller.openSnoozePicker(for: row)
+            },
+            onToggleUnread: {
+                Task { await controller.toggleUnread(threadId: row.id) }
             },
             onToggleStar: {
                 Task { await controller.toggleStar(threadId: row.id) }
@@ -510,15 +604,69 @@ struct InboxListView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 10) {
-            Text(emptyTitle)
-                .font(DreamFont.sans(16, weight: .medium))
-                .foregroundStyle(p.text)
-            Text(emptySubtitle)
-                .font(DreamFont.sans(13))
-                .foregroundStyle(p.faint)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
+        let isInboxZero = isAllInboxRoot && controller.activeBucket == .needsYou && !controller.inlineFilterActive && controller.m365Auth.signedIn
+        return VStack(spacing: 12) {
+            if isInboxZero {
+                CopycatMark(size: 40)
+                Text("Inbox Zero")
+                    .font(DreamFont.sans(18, weight: .semibold))
+                    .tracking(-0.3)
+                    .foregroundStyle(p.text)
+                Text(controller.clearedTodayCount > 0
+                     ? "All clear — \(controller.clearedTodayCount) handled today."
+                     : "Everything awaiting your reply across Teams, Outlook & Agents is clear.")
+                    .font(DreamFont.sans(13))
+                    .foregroundStyle(p.dim)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+
+                HStack(spacing: 8) {
+                    if controller.waitingCount > 0 {
+                        Button("Waiting (\(controller.waitingCount))") {
+                            controller.selectBucket(.inProgress)
+                        }
+                        .font(DreamFont.sans(12, weight: .medium))
+                        .foregroundStyle(p.text)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(p.wash)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .buttonStyle(DreamPressButtonStyle())
+                    }
+                    if controller.activeOrcaAttentionCount > 0 {
+                        Button("Agents (\(controller.activeOrcaAttentionCount))") {
+                            controller.destination = .agents
+                        }
+                        .font(DreamFont.sans(12, weight: .medium))
+                        .foregroundStyle(p.text)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(p.wash)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .buttonStyle(DreamPressButtonStyle())
+                    }
+                    Button("New Message") {
+                        controller.openCompose()
+                    }
+                    .font(DreamFont.sans(12, weight: .medium))
+                    .foregroundStyle(p.primaryButtonFg)
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .background(p.primaryButtonBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .buttonStyle(DreamPressButtonStyle())
+                }
+                .padding(.top, 4)
+            } else {
+                Text(emptyTitle)
+                    .font(DreamFont.sans(16, weight: .medium))
+                    .foregroundStyle(p.text)
+                Text(emptySubtitle)
+                    .font(DreamFont.sans(13))
+                    .foregroundStyle(p.faint)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -566,6 +714,8 @@ private struct InboxRowView: View {
     let onOpen: () -> Void
     let onPromote: () -> Void
     let onQuickLabel: () -> Void
+    let onSnooze: () -> Void
+    let onToggleUnread: () -> Void
     let onToggleStar: () -> Void
     let onAssignFolder: (String?) -> Void
     let onStartNewFolder: () -> Void
@@ -582,14 +732,18 @@ private struct InboxRowView: View {
     var body: some View {
         Button(action: onOpen) {
             HStack(spacing: 12) {
-                // Column 1: Clean inline unread indicator + 20x20 source tile (never overhangs left margin)
+                // Column 1: Single clean leading state dot/glyph + 20x20 source tile (no double orange dots!)
                 HStack(spacing: 7) {
-                    Circle()
-                        .fill(row.isUnread ? p.accent : Color.clear)
-                        .frame(width: 5.5, height: 5.5)
+                    if row.source == .orca, let state = row.agentState {
+                        StatusGlyph(state: state, size: 7.5)
+                    } else {
+                        Circle()
+                            .fill(row.isUnread ? p.accent : Color.clear)
+                            .frame(width: 5.5, height: 5.5)
+                    }
                     SourceTile(source: row.source, harness: row.agentHarness, size: 20)
                 }
-                .frame(width: 33, alignment: .leading)
+                .frame(width: 35, alignment: .leading)
 
                 // Column 2: Clean single primary sender/group/project label (172pt fixed track)
                 let col2Label: String = {
@@ -602,17 +756,12 @@ private struct InboxRowView: View {
                     return row.senderName
                 }()
 
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if row.source == .orca, let state = row.agentState {
-                        StatusGlyph(state: state, size: 8.5)
-                    }
-                    Text(col2Label)
-                        .font(DreamFont.sans(13, weight: (row.isUnread || isNeedsReply) ? .medium : .regular))
-                        .foregroundStyle(p.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .frame(width: 172, alignment: .leading)
+                Text(col2Label)
+                    .font(DreamFont.sans(13, weight: (row.isUnread || isNeedsReply) ? .medium : .regular))
+                    .foregroundStyle(p.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: 172, alignment: .leading)
 
                 // Column 3: Subject + inline single-line preview (zero duplication)
                 Group {
@@ -646,7 +795,6 @@ private struct InboxRowView: View {
                                 Text(row.preview)
                                     .font(DreamFont.sans(13, weight: row.isUnread ? .medium : .regular))
                                     .foregroundColor(row.replyState == .youReplied ? p.dim : p.text)
-                                    .underline(isSelected, color: p.isDark ? p.accent : p.text)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                             } else {
@@ -654,7 +802,6 @@ private struct InboxRowView: View {
                                     Text(row.title)
                                         .font(DreamFont.sans(13, weight: row.isUnread ? .medium : .regular))
                                         .foregroundColor(row.replyState == .youReplied ? p.dim : p.text)
-                                        .underline(isSelected, color: p.isDark ? p.accent : p.text)
                                     + Text("   ")
                                         .font(DreamFont.sans(12.5))
                                     + Text(row.preview)
@@ -683,12 +830,38 @@ private struct InboxRowView: View {
                                 .buttonStyle(.plain)
                         }
                         inlineActionIcon("tag", active: row.folderId != nil, help: "Label (F)", action: onQuickLabel)
+                        inlineActionIcon("clock", active: row.snoozeUntil != nil, help: "Snooze (H)", action: onSnooze)
                         inlineActionIcon(row.isStarred ? "star.fill" : "star", active: row.isStarred, activeColor: Color(hex: 0xD99018), help: "Star (S)", action: onToggleStar)
                         inlineActionIcon("checkmark", active: false, help: "Mark done (E)", action: onMarkDone)
                         inlineActionIcon("bell.slash", active: false, help: "Mute (L)", action: onMute)
                     }
                     .fixedSize()
                 } else {
+                    if row.hasAttachments {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(p.faint)
+                    }
+                    if row.linkedThreadId != nil {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 10))
+                            .foregroundStyle(p.accentText)
+                            .help("Linked to Orca agent")
+                    }
+                    if let snooze = row.snoozeUntil, snooze > Date() {
+                        HStack(spacing: 3) {
+                            Image(systemName: "clock")
+                                .font(.system(size: 9))
+                            Text(SnoozePreset.shortWakeLabel(for: snooze))
+                                .font(DreamFont.sans(10.5, weight: .medium))
+                        }
+                        .foregroundStyle(p.accentText)
+                        .padding(.horizontal, 6)
+                        .frame(height: 19)
+                        .background(p.accentSoft)
+                        .clipShape(Capsule())
+                        .fixedSize()
+                    }
                     if row.isStarred {
                         Image(systemName: "star.fill")
                             .font(.system(size: 10))
@@ -739,7 +912,7 @@ private struct InboxRowView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                    .strokeBorder(isSelected ? p.line : Color.clear, lineWidth: 1)
+                    .strokeBorder(isSelected ? p.lineStrong : Color.clear, lineWidth: 1)
             )
             .overlay(alignment: .bottom) {
                 Rectangle()
@@ -755,6 +928,8 @@ private struct InboxRowView: View {
         }
         .contextMenu {
             Button("Quick label… (F)", action: onQuickLabel)
+            Button("Snooze until… (H)", action: onSnooze)
+            Button(row.isUnread ? "Mark as read (U)" : "Mark as unread (U)", action: onToggleUnread)
             Button(row.isStarred ? "Remove star" : "Star (S)", action: onToggleStar)
             Menu("Move to label") {
                 ForEach(folders) { folder in

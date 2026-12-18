@@ -89,10 +89,15 @@ enum SnapshotVerifier {
         controller.selectOutlookView()
         if let firstOutlook = controller.rows.first?.id {
             await controller.openThread(id: firstOutlook)
+            if publicDemo {
+                controller.activeThreadAttachments = [
+                    MailAttachmentSummary(id: "att-1", name: "Q4-Edge-Latency-Report.pdf", sizeBytes: 438_200, contentType: "application/pdf")
+                ]
+            }
         }
         await capture("02-outlook-split-light.png")
 
-        // 2b. Dedicated Teams Split-Pane View (Light)
+        // 2b. Dedicated Teams Split-Pane View (DMs + Group Chats + Subscribed Channels, Light)
         controller.selectTeamsView()
         if let firstTeams = controller.rows.first?.id {
             await controller.openThread(id: firstTeams)
@@ -157,7 +162,25 @@ enum SnapshotVerifier {
                 controller.openQuickLabelPicker(for: firstRow)
                 await capture("12-quick-label-picker.png")
                 controller.closeQuickLabelPicker()
+
+                controller.openSnoozePicker(for: firstRow)
+                await capture("13-snooze-picker.png")
+                controller.closeSnoozePicker()
             }
+
+            controller.selectTeamsView()
+            if let firstTeams = controller.rows.first?.id {
+                await controller.openThread(id: firstTeams)
+                if let active = controller.activeThread {
+                    controller.openAgentHandoff(for: active)
+                    await capture("14-agent-handoff-modal.png")
+                    controller.closeAgentHandoff()
+                }
+            }
+
+            controller.openCompose()
+            await capture("15-quick-compose-modal.png")
+            controller.closeCompose()
 
             await populateBreakUIFixture(controller: controller)
             controller.destination = .inbox
@@ -189,6 +212,21 @@ enum SnapshotVerifier {
             message: "Signed in as jordan@acme.example.com"
         )
         controller.mcpServerURLInput = "https://mcp.acme.example.com/mcp"
+        controller.upcomingEvents = [
+            CalendarEventSummary(
+                id: "ev-demo-1",
+                subject: "Q4 Architecture Sync",
+                startAt: now.addingTimeInterval(14 * 60),
+                endAt: now.addingTimeInterval(44 * 60),
+                joinUrl: "https://teams.microsoft.com/l/meetup-join/demo"
+            )
+        ]
+        controller.availableTeamsChannels = [
+            TeamsChannelDescriptor(teamId: "t-eng", teamName: "Platform", channelId: "c-rel", displayName: "release-ops"),
+            TeamsChannelDescriptor(teamId: "t-eng", teamName: "Platform", channelId: "c-ai", displayName: "ai-craft"),
+            TeamsChannelDescriptor(teamId: "t-eng", teamName: "Platform", channelId: "c-gen", displayName: "General")
+        ]
+        controller.subscribedChannelIds = ["t-eng|c-rel", "t-eng|c-ai"]
         controller.orcaProjects = [
             OrcaProjectGroup(id: "r1", name: "api-gateway", path: "~/projects/api-gateway"),
             OrcaProjectGroup(id: "r2", name: "web-dashboard", path: "~/projects/web-dashboard"),
@@ -236,11 +274,39 @@ enum SnapshotVerifier {
                     updatedAt: now.addingTimeInterval(-720),
                     externalId: "mail-demo-1",
                     recipientType: "mail",
-                    recipientTarget: "alex@acme.example.com"
+                    recipientTarget: "alex@acme.example.com",
+                    hasAttachments: true,
+                    toRecipientsSummary: "Jordan Lee",
+                    ccRecipientsSummary: "Maya Chen, Platform Leads"
                 ),
                 whereLabel: "Outlook · alex@acme.example.com",
                 messages: [
-                    MessageItem(id: "om1", threadId: "outlook-live-demo-1", authorName: "Alex Rivera", isFromUser: false, body: "Hi Jordan,\n\nAttached the p99 breakdown across EU-West and US-East after enabling edge caching on the token introspection route.\n\n• EU-West p99 dropped from 215ms → 84ms\n• US-East p99 dropped from 198ms → 91ms\n• Zero cache-key collisions across 1.4M requests\n\nLet me know if the 120ms target works for your team so we can lock Q4 budgets before Friday.\n\nBest,\nAlex", timestamp: now.addingTimeInterval(-720))
+                    MessageItem(id: "om1", threadId: "outlook-live-demo-1", authorName: "Alex Rivera", isFromUser: false, body: "Hi Jordan,\n\nAttached the p99 breakdown across EU-West and US-East after enabling edge caching on [PR #418](https://github.com/acme/api-gateway/pull/418).\n\n• EU-West p99 dropped from 215ms → 84ms\n• US-East p99 dropped from 198ms → 91ms\n• Zero cache-key collisions across 1.4M requests\n\nLet me know if the 120ms target works for your team so we can lock Q4 budgets before Friday.\n\nBest,\nAlex", timestamp: now.addingTimeInterval(-720))
+                ]
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "teams-live-ch-t-eng-c-rel",
+                    source: .teams,
+                    scope: .work,
+                    bucket: .needsYou,
+                    replyState: .needsYourReply,
+                    priority: .high,
+                    isUnread: true,
+                    senderName: "Priya Nair",
+                    channelOrWorkspace: "#release-ops",
+                    projectName: "Platform",
+                    title: "#release-ops · Platform",
+                    preview: "Priya Nair: @Jordan are we green to ship the macOS 0.4.0 DMG after smoke checks?",
+                    whyBadge: "Mentioned",
+                    updatedAt: now.addingTimeInterval(-960),
+                    externalId: "t-eng|c-rel",
+                    recipientType: "channel",
+                    recipientTarget: "t-eng|c-rel|msg-rel-1"
+                ),
+                whereLabel: "#release-ops · Platform · Teams Channel",
+                messages: [
+                    MessageItem(id: "chm1", threadId: "teams-live-ch-t-eng-c-rel", authorName: "Priya Nair", isFromUser: false, body: "@Jordan are we green to ship the macOS 0.4.0 DMG after smoke checks? Build artifacts are ready in [Release #42](https://github.com/acme/copycat/releases).", timestamp: now.addingTimeInterval(-960))
                 ]
             ),
             ThreadDetail(

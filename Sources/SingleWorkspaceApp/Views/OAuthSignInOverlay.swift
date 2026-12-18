@@ -26,9 +26,7 @@ struct OAuthSignInOverlay: View {
                             .font(DreamFont.sans(15, weight: .semibold))
                             .foregroundStyle(p.text)
                         HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.7)
+                            CopycatSpinner(size: 11)
                             Text(controller.pendingOAuthURL == nil
                                  ? "Discovering OAuth 2.1 endpoints…"
                                  : "Waiting for browser authorization…")
@@ -143,24 +141,24 @@ struct ShortcutsHelpOverlay: View {
 
     private let leftItems: [(String, String)] = [
         ("⌘K", "Search & commands"),
+        ("C / ⌘N", "New message (Email / Teams)"),
         ("⌘1 – ⌘4", "All Inbox · Teams · Outlook · Agents"),
         ("⌘5 / ⌘,", "Connections · Settings"),
         ("J / K", "Next / previous item"),
-        ("↵", "Open conversation"),
-        ("Esc", "Back / close overlay")
+        ("/", "Filter current view"),
+        ("↵ / Esc", "Open · Back / close")
     ]
 
     private let rightItems: [(String, String)] = [
+        ("A", "Hand off to Orca Agent"),
+        ("H", "Snooze until later"),
         ("F", "Quick label & auto-file"),
+        ("U", "Toggle Read / Unread"),
         ("S", "Star / unstar"),
-        ("R", "Focus reply composer"),
-        ("⌘↵", "Send reply (5s Undo on M365)"),
-        ("E", "Mark done"),
-        ("L", "Mute / later"),
-        ("Z", "Undo last action"),
-        ("⌘⇧O", "Agents: By Project / Unified Flow"),
-        ("⌘⇧D", "Light / Dark theme"),
-        ("⌘⇧R", "Sync workspace now")
+        ("R / ⌘↵", "Reply · Send (5s Undo)"),
+        ("E / L", "Done · Mute"),
+        ("Z / ⌘Z", "Undo (20-step stack)"),
+        ("⌘⇧O / ⌘⇧D", "Agents view · Theme")
     ]
 
     var body: some View {

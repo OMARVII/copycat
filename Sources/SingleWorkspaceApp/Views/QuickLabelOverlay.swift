@@ -53,7 +53,10 @@ struct QuickLabelOverlay: View {
                         .foregroundStyle(p.text)
                         .focused($inputFocused)
                         .onSubmit { submitPrimaryAction() }
-                    KeycapBadge(key: "ESC")
+                    Button { controller.closeQuickLabelPicker() } label: {
+                        KeycapBadge(key: "ESC")
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 46)
@@ -83,82 +86,91 @@ struct QuickLabelOverlay: View {
                     Rectangle().fill(p.lineSubtle).frame(height: 1)
                 }
 
-                // Labels & Smart Suggestions
-                VStack(alignment: .leading, spacing: 2) {
-                    if !trimmedQuery.isEmpty && !exactFolderMatch {
-                        Button {
-                            let name = trimmedQuery
-                            Task {
-                                await controller.createAndApplyQuickLabel(
-                                    row: targetRow,
-                                    name: name,
-                                    rememberRule: rememberForFuture
-                                )
+                // Scrollable Labels & Smart Suggestions (bounded height for 580pt min window)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if !matchingFolders.isEmpty {
+                            Text("YOUR LABELS")
+                                .font(DreamFont.mono(9.5, weight: .medium))
+                                .tracking(0.8)
+                                .foregroundStyle(p.faint)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 8)
+                                .padding(.bottom, 2)
+
+                            let clampedIdx = max(0, min(matchingFolders.count - 1, controller.quickLabelSelectedIndex))
+                            ForEach(Array(matchingFolders.enumerated()), id: \.element.id) { idx, folder in
+                                let assigned = targetRow.folderId == folder.id
+                                let highlighted = idx == clampedIdx
+                                Button {
+                                    Task {
+                                        await controller.applyQuickLabel(
+                                            row: targetRow,
+                                            folderId: assigned ? nil : folder.id,
+                                            rememberRule: !assigned && rememberForFuture
+                                        )
+                                    }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Circle()
+                                            .fill(folder.swatchColor(in: p))
+                                            .frame(width: 8, height: 8)
+                                        Text(folder.name)
+                                            .font(DreamFont.sans(13, weight: (assigned || highlighted) ? .medium : .regular))
+                                            .foregroundStyle(p.text)
+                                        Spacer()
+                                        if assigned {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(p.accent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 33)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(highlighted ? p.rowSelected : (assigned ? p.wash : Color.clear))
+                                    )
+                                    .padding(.horizontal, 8)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(DreamPressButtonStyle(scale: 0.99))
                             }
-                        } label: {
-                            HStack(spacing: 9) {
-                                Image(systemName: "plus.circle.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(p.accent)
-                                Text("Create \"\(trimmedQuery)\" & apply")
-                                    .font(DreamFont.sans(13, weight: .medium))
-                                    .foregroundStyle(p.text)
-                                Spacer()
-                                KeycapBadge(key: "↵")
-                            }
-                            .padding(.horizontal, 14)
-                            .frame(height: 34)
-                            .background(p.wash)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 8)
-                        .padding(.top, 6)
-                    }
 
-                    if !matchingFolders.isEmpty {
-                        Text("YOUR LABELS")
-                            .font(DreamFont.mono(9.5, weight: .medium))
-                            .tracking(0.8)
-                            .foregroundStyle(p.faint)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 8)
-                            .padding(.bottom, 2)
-
-                        ForEach(matchingFolders) { folder in
-                            let assigned = targetRow.folderId == folder.id
+                        if !trimmedQuery.isEmpty && !exactFolderMatch {
                             Button {
+                                let name = trimmedQuery
                                 Task {
-                                    await controller.applyQuickLabel(
+                                    await controller.createAndApplyQuickLabel(
                                         row: targetRow,
-                                        folderId: assigned ? nil : folder.id,
-                                        rememberRule: !assigned && rememberForFuture
+                                        name: name,
+                                        rememberRule: rememberForFuture
                                     )
                                 }
                             } label: {
-                                HStack(spacing: 10) {
-                                    Circle()
-                                        .fill(folder.swatchColor(in: p))
-                                        .frame(width: 8, height: 8)
-                                    Text(folder.name)
-                                        .font(DreamFont.sans(13, weight: assigned ? .medium : .regular))
+                                HStack(spacing: 9) {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(p.accent)
+                                    Text("Create \"\(trimmedQuery)\" & apply")
+                                        .font(DreamFont.sans(13, weight: .medium))
                                         .foregroundStyle(p.text)
                                     Spacer()
-                                    if assigned {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(p.accent)
+                                    if matchingFolders.isEmpty {
+                                        KeycapBadge(key: "↵")
                                     }
                                 }
-                                .padding(.horizontal, 16)
-                                .frame(height: 33)
-                                .background(assigned ? p.wash : Color.clear)
+                                .padding(.horizontal, 12)
+                                .frame(height: 34)
+                                .background(p.wash)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(DreamPressButtonStyle(scale: 0.99))
+                            .padding(.horizontal, 8)
+                            .padding(.top, 6)
                         }
-                    }
 
                     if !suggestions.isEmpty {
                         Text("SUGGESTED LABELS")
@@ -222,6 +234,8 @@ struct QuickLabelOverlay: View {
                     }
                 }
                 .padding(.bottom, 6)
+                }
+                .frame(maxHeight: 240)
 
                 // Gmail-style Auto-Remember toggle
                 if let candidate = ruleCandidate {
@@ -252,7 +266,7 @@ struct QuickLabelOverlay: View {
             .frame(width: 400)
             .background(p.appRaised)
             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(p.lineStrong, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(p.line, lineWidth: 0.75))
             .shadow(color: p.paletteShadow.opacity(0.6), radius: 22, x: 0, y: 12)
             .padding(.top, 78)
         }
@@ -260,9 +274,12 @@ struct QuickLabelOverlay: View {
     }
 
     private func submitPrimaryAction() {
-        if let first = matchingFolders.first, exactFolderMatch || trimmedQuery.isEmpty {
+        // Select top matching existing label first (prevents creating duplicate "arch" when "Architecture" matches!)
+        if !matchingFolders.isEmpty {
+            let clamped = max(0, min(matchingFolders.count - 1, controller.quickLabelSelectedIndex))
+            let picked = matchingFolders[clamped]
             Task {
-                await controller.applyQuickLabel(row: targetRow, folderId: first.id, rememberRule: rememberForFuture)
+                await controller.applyQuickLabel(row: targetRow, folderId: picked.id, rememberRule: rememberForFuture)
             }
         } else if !trimmedQuery.isEmpty {
             let name = trimmedQuery

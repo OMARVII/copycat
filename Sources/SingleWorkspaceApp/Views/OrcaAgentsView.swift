@@ -7,6 +7,7 @@ import SwiftUI
 struct OrcaAgentsView: View {
     @Bindable var controller: WorkspaceController
     @Environment(\.dream) private var p
+    @FocusState private var unifiedComposerFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -29,6 +30,11 @@ struct OrcaAgentsView: View {
             if mode == .agentChats, let id = controller.selectedOrcaSessionId ?? controller.filteredOrcaSessions.first?.id {
                 controller.selectedOrcaSessionId = id
                 Task { await controller.openThread(id: id) }
+            }
+        }
+        .onChange(of: controller.focusComposerToken) { _, _ in
+            if controller.orcaViewMode == .unifiedFlow {
+                unifiedComposerFocused = true
             }
         }
     }
@@ -74,17 +80,23 @@ struct OrcaAgentsView: View {
             Button {
                 Task { await controller.syncOrcaLive(silent: false) }
             } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(p.faint)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+                Group {
+                    if controller.isSyncing {
+                        CopycatSpinner(size: 12)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.faint)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DreamPressButtonStyle(scale: 0.94))
             .help("Refresh Orca projects & sessions")
         }
-        .frame(height: 52)
-        .padding(.horizontal, 20)
+        .frame(height: 46)
+        .padding(.horizontal, 18)
         .overlay(alignment: .bottom) {
             Rectangle().fill(p.line).frame(height: 1)
         }
@@ -195,12 +207,15 @@ struct OrcaAgentsView: View {
         let collapsed = controller.collapsedProjectNames.contains(group.name)
         return VStack(alignment: .leading, spacing: 1) {
             Button {
-                controller.toggleProjectCollapsed(group.name)
+                withAnimation(DreamMotion.snappy) {
+                    controller.toggleProjectCollapsed(group.name)
+                }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(p.faint)
+                        .rotationEffect(.degrees(collapsed ? 0 : 90))
                         .frame(width: 10)
                     Text(group.name)
                         .font(DreamFont.sans(12, weight: .medium))
@@ -357,19 +372,18 @@ struct OrcaAgentsView: View {
                 .padding(.bottom, 4)
             }
 
+            let canSend = !controller.unifiedComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && selectedTargetSession != nil
             HStack(spacing: 10) {
                 TextField(
                     "Reply to \(selectedTargetSession?.title ?? "agent")…",
-                    text: $controller.unifiedComposerText
+                    text: $controller.unifiedComposerText,
+                    axis: .vertical
                 )
                 .textFieldStyle(.plain)
                 .font(DreamFont.sans(13.5))
                 .foregroundStyle(p.text)
-                .onSubmit {
-                    if let id = selectedTargetSession?.id {
-                        Task { await controller.sendAgentReply(threadId: id, text: controller.unifiedComposerText) }
-                    }
-                }
+                .lineLimit(1...5)
+                .focused($unifiedComposerFocused)
 
                 Button {
                     if let id = selectedTargetSession?.id {
@@ -378,21 +392,24 @@ struct OrcaAgentsView: View {
                 } label: {
                     Text("Send ⌘↵")
                         .font(DreamFont.sans(12, weight: .medium))
-                        .foregroundStyle(p.primaryButtonFg)
+                        .foregroundStyle(canSend ? p.primaryButtonFg : p.faint)
                         .padding(.horizontal, 11)
                         .frame(height: 27)
-                        .background(p.primaryButtonBg)
+                        .background(canSend ? p.primaryButtonBg : p.wash)
                         .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-                .buttonStyle(.plain)
-                .disabled(controller.unifiedComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .buttonStyle(DreamPressButtonStyle())
+                .disabled(!canSend)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
         }
         .background(p.appSurface)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(p.lineStrong, lineWidth: 1))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(unifiedComposerFocused ? p.accent.opacity(0.55) : p.lineStrong, lineWidth: 1)
+        )
     }
 }
 
@@ -426,15 +443,25 @@ private struct UnifiedAgentRow: View {
 
                 Spacer()
 
+                if isTargeted && !hovered {
+                    Text("Reply target")
+                        .font(DreamFont.sans(10.5, weight: .medium))
+                        .foregroundStyle(p.accentText)
+                        .padding(.horizontal, 7)
+                        .frame(height: 19)
+                        .background(p.accentSoft)
+                        .clipShape(Capsule())
+                }
+
                 if hovered {
                     Button("Open", action: onOpenProjectView)
                         .font(DreamFont.sans(11.5))
                         .foregroundStyle(p.dim)
-                        .buttonStyle(.plain)
+                        .buttonStyle(DreamPressButtonStyle())
                     Button("Orca ↗", action: onOpenInOrca)
                         .font(DreamFont.sans(11.5))
                         .foregroundStyle(p.dim)
-                        .buttonStyle(.plain)
+                        .buttonStyle(DreamPressButtonStyle())
                 } else {
                     Text(session.senderName)
                         .font(DreamFont.sans(11.5))
@@ -456,15 +483,20 @@ private struct UnifiedAgentRow: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(isTargeted ? p.rowSelected : (hovered ? p.rowHover : Color.clear))
-        .overlay(alignment: .leading) {
-            if isTargeted {
-                Rectangle().fill(p.accent).frame(width: 2)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isTargeted ? p.rowSelected : (hovered ? p.rowHover : Color.clear))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(isTargeted ? p.lineStrong : Color.clear, lineWidth: 1)
+        )
+        .overlay(alignment: .bottom) {
+            if !isTargeted {
+                Rectangle().fill(p.lineSubtle).frame(height: 1).padding(.horizontal, 10)
             }
         }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(p.lineSubtle).frame(height: 1)
-        }
+        .padding(.vertical, 2)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTarget)
         .onHover { hovered = $0 }

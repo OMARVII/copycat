@@ -1,0 +1,640 @@
+import AppKit
+import SingleWorkspaceCore
+import SwiftUI
+
+// MARK: - 1. Time-Based Snooze Overlay (`H` key or Clock Button)
+
+struct SnoozeOverlay: View {
+    @Bindable var controller: WorkspaceController
+    let targetRow: InboxRowSummary
+    @Environment(\.dream) private var p
+    @State private var hoveredId: String? = nil
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(p.isDark ? 0.44 : 0.14)
+                .ignoresSafeArea()
+                .onTapGesture { controller.closeSnoozePicker() }
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 9) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(p.accent)
+                    Text("Snooze until…")
+                        .font(DreamFont.sans(14, weight: .semibold))
+                        .foregroundStyle(p.text)
+                    Spacer()
+                    Button { controller.closeSnoozePicker() } label: {
+                        KeycapBadge(key: "ESC")
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 44)
+                .overlay(alignment: .bottom) { Rectangle().fill(p.line).frame(height: 1) }
+
+                // Target summary context
+                HStack(spacing: 7) {
+                    SourceTile(source: targetRow.source, harness: targetRow.agentHarness, size: 14)
+                    Text(targetRow.channelOrWorkspace ?? targetRow.senderName)
+                        .font(DreamFont.sans(11.5, weight: .medium))
+                        .foregroundStyle(p.dim)
+                        .lineLimit(1)
+                    Text("·")
+                        .foregroundStyle(p.faint)
+                    Text(targetRow.title)
+                        .font(DreamFont.sans(11.5))
+                        .foregroundStyle(p.faint)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(p.appSurface.opacity(0.7))
+                .overlay(alignment: .bottom) { Rectangle().fill(p.lineSubtle).frame(height: 1) }
+
+                VStack(spacing: 2) {
+                    ForEach(SnoozePreset.allCases) { preset in
+                        let wake = preset.wakeDate()
+                        let isHovered = hoveredId == preset.id
+                        Button {
+                            Task { await controller.snoozeThread(targetRow.id, preset: preset) }
+                        } label: {
+                            HStack(spacing: 10) {
+                                KeycapBadge(key: preset.shortcutKey)
+                                Text(preset.label)
+                                    .font(DreamFont.sans(13, weight: .medium))
+                                    .foregroundStyle(p.text)
+                                Spacer()
+                                Text(wake.formatted(date: .abbreviated, time: .shortened))
+                                    .font(DreamFont.sans(11.5))
+                                    .monospacedDigit()
+                                    .foregroundStyle(p.faint)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                            .background(isHovered ? p.wash : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(DreamPressButtonStyle(scale: 0.985))
+                        .onHover { hoveredId = $0 ? preset.id : (hoveredId == preset.id ? nil : hoveredId) }
+                    }
+
+                    Divider().overlay(p.lineSubtle).padding(.vertical, 4).padding(.horizontal, 8)
+
+                    let isMuteHovered = hoveredId == "mute"
+                    Button {
+                        controller.closeSnoozePicker()
+                        Task { await controller.snoozeLater(threadId: targetRow.id) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            KeycapBadge(key: "L")
+                            Image(systemName: "bell.slash")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.dim)
+                            Text("Mute permanently")
+                                .font(DreamFont.sans(13))
+                                .foregroundStyle(p.dim)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                        .background(isMuteHovered ? p.wash : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(DreamPressButtonStyle(scale: 0.985))
+                    .onHover { hoveredId = $0 ? "mute" : (hoveredId == "mute" ? nil : hoveredId) }
+                }
+                .padding(8)
+            }
+            .frame(width: 360)
+            .background(p.appRaised)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.line, lineWidth: 0.75))
+            .shadow(color: p.paletteShadow.opacity(0.55), radius: 22, x: 0, y: 12)
+            .padding(.top, 84)
+        }
+    }
+}
+
+// MARK: - 2. Human ↔ Orca Agent Handoff Overlay (`A` key — Copycat's 100× Moat)
+
+struct AgentHandoffOverlay: View {
+    @Bindable var controller: WorkspaceController
+    let sourceThread: ThreadDetail
+    @Environment(\.dream) private var p
+
+    @State private var selectedAgentId: String = ""
+    @State private var instructionText: String = ""
+    @FocusState private var promptFocused: Bool
+
+    private var availableAgents: [InboxRowSummary] {
+        let active = controller.filteredOrcaSessions
+        return active.isEmpty ? controller.orcaSessions : active
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(p.isDark ? 0.48 : 0.16)
+                .ignoresSafeArea()
+                .onTapGesture { controller.closeAgentHandoff() }
+
+            VStack(alignment: .leading, spacing: 0) {
+                // Header
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(p.accent)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Hand off to Orca Agent")
+                            .font(DreamFont.sans(14.5, weight: .semibold))
+                            .foregroundStyle(p.text)
+                        Text("Links this \(sourceThread.summary.source.displayName) thread to a live coding agent.")
+                            .font(DreamFont.sans(11.5))
+                            .foregroundStyle(p.faint)
+                    }
+                    Spacer()
+                    Button { controller.closeAgentHandoff() } label: {
+                        KeycapBadge(key: "ESC")
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 13)
+                .overlay(alignment: .bottom) { Rectangle().fill(p.line).frame(height: 1) }
+
+                VStack(alignment: .leading, spacing: 14) {
+                    // Source context pill
+                    HStack(spacing: 8) {
+                        SourceTile(source: sourceThread.summary.source, size: 16)
+                        Text(sourceThread.summary.channelOrWorkspace ?? sourceThread.summary.senderName)
+                            .font(DreamFont.sans(12, weight: .semibold))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
+                        Text("·")
+                            .foregroundStyle(p.faint)
+                        Text(sourceThread.summary.title)
+                            .font(DreamFont.sans(12))
+                            .foregroundStyle(p.dim)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(p.appSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.lineSubtle, lineWidth: 1))
+
+                    // Target Orca agent picker
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("TARGET AGENT SESSION")
+                            .font(DreamFont.mono(9.5, weight: .medium))
+                            .tracking(0.8)
+                            .foregroundStyle(p.faint)
+
+                        if availableAgents.isEmpty {
+                            Text("No live Orca agent terminals detected. Open Orca on your Mac and press ⌘⇧R.")
+                                .font(DreamFont.sans(12.5))
+                                .foregroundStyle(p.dim)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(p.appSurface)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        } else {
+                            ScrollView {
+                                VStack(spacing: 3) {
+                                    ForEach(availableAgents.prefix(8)) { agent in
+                                        let active = selectedAgentId == agent.id
+                                        Button {
+                                            selectedAgentId = agent.id
+                                        } label: {
+                                            HStack(spacing: 9) {
+                                                StatusGlyph(state: agent.agentState ?? .done, size: 8.5)
+                                                Text(agent.projectName ?? "Orca")
+                                                    .font(DreamFont.sans(12, weight: .medium))
+                                                    .foregroundStyle(p.dim)
+                                                Text("/")
+                                                    .foregroundStyle(p.faint)
+                                                Text(agent.title)
+                                                    .font(DreamFont.sans(12.5, weight: active ? .semibold : .regular))
+                                                    .foregroundStyle(p.text)
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                Text(agent.senderName)
+                                                    .font(DreamFont.mono(10.5))
+                                                    .foregroundStyle(p.faint)
+                                                if active {
+                                                    Image(systemName: "checkmark.circle.fill")
+                                                        .font(.system(size: 13))
+                                                        .foregroundStyle(p.accent)
+                                                }
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 32)
+                                            .background(active ? p.rowSelected : Color.clear)
+                                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .strokeBorder(active ? p.lineStrong : Color.clear, lineWidth: 1)
+                                            )
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(DreamPressButtonStyle(scale: 0.99))
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: 144)
+                        }
+                    }
+
+                    // Editable instruction payload
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("PROMPT TO SEND")
+                            .font(DreamFont.mono(9.5, weight: .medium))
+                            .tracking(0.8)
+                            .foregroundStyle(p.faint)
+
+                        TextEditor(text: $instructionText)
+                            .font(DreamFont.sans(13))
+                            .foregroundStyle(p.text)
+                            .scrollContentBackground(.hidden)
+                            .focused($promptFocused)
+                            .padding(8)
+                            .frame(height: 132)
+                            .background(p.appSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(promptFocused ? p.accent.opacity(0.55) : p.line, lineWidth: 1)
+                            )
+                    }
+
+                    // Footer buttons
+                    HStack(spacing: 10) {
+                        Button("Cancel") {
+                            controller.closeAgentHandoff()
+                        }
+                        .font(DreamFont.sans(12.5))
+                        .foregroundStyle(p.dim)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(p.wash)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .buttonStyle(DreamPressButtonStyle())
+
+                        Spacer()
+
+                        let canSend = !selectedAgentId.isEmpty && !instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Button {
+                            let agentId = selectedAgentId
+                            let prompt = instructionText
+                            Task {
+                                await controller.dispatchHandoffToAgent(
+                                    humanThread: sourceThread,
+                                    agentThreadId: agentId,
+                                    prompt: prompt
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "paperplane.fill")
+                                    .font(.system(size: 10.5))
+                                Text("Send to Agent ⌘↵")
+                                    .font(DreamFont.sans(12.5, weight: .medium))
+                            }
+                            .foregroundStyle(canSend ? p.primaryButtonFg : p.faint)
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background(canSend ? p.primaryButtonBg : p.wash)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(DreamPressButtonStyle())
+                        .disabled(!canSend)
+                        .keyboardShortcut(.return, modifiers: .command)
+                    }
+                }
+                .padding(18)
+            }
+            .frame(width: 530)
+            .background(p.appRaised)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.line, lineWidth: 0.75))
+            .shadow(color: p.paletteShadow.opacity(0.6), radius: 26, x: 0, y: 14)
+            .padding(.top, 56)
+        }
+        .onAppear {
+            selectedAgentId = sourceThread.summary.linkedThreadId
+                ?? availableAgents.first?.id
+                ?? ""
+            let latestExcerpt = sourceThread.messages.suffix(2)
+                .map { "\($0.authorName): \($0.body)" }
+                .joined(separator: "\n")
+            let contextSource = sourceThread.summary.channelOrWorkspace ?? sourceThread.summary.senderName
+            instructionText = """
+            Context from \(sourceThread.summary.source.displayName) (\(contextSource) — \(sourceThread.summary.title)):
+            \(latestExcerpt.prefix(700))
+
+            Please investigate this and draft a concise status update I can reply with.
+            """
+            promptFocused = true
+        }
+    }
+}
+
+// MARK: - 3. Universal Quick Compose Overlay (`C` / `⌘N` — Email + Teams with 5s Undo Safety)
+
+struct QuickComposeOverlay: View {
+    @Bindable var controller: WorkspaceController
+    @Environment(\.dream) private var p
+
+    enum ComposeChannel: String, CaseIterable, Identifiable {
+        case outlook = "Email"
+        case teams = "Teams"
+        var id: String { rawValue }
+    }
+
+    @State private var channel: ComposeChannel = .outlook
+    @State private var toField: String = ""
+    @State private var ccField: String = ""
+    @State private var showCC: Bool = false
+    @State private var subject: String = ""
+    @State private var bodyText: String = ""
+    @State private var selectedTeamsThreadId: String = ""
+    @FocusState private var toFocused: Bool
+    @FocusState private var bodyFocused: Bool
+
+    private var teamsTargets: [InboxRowSummary] {
+        controller.allWorkRows.filter { $0.source == .teams }
+    }
+
+    private var contactSuggestions: [ColleagueContact] {
+        let q = toField.split(separator: ",").last.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        guard !q.isEmpty, !q.contains("@") else { return [] }
+        return controller.knownContacts.filter {
+            $0.name.localizedCaseInsensitiveContains(q) || $0.email.localizedCaseInsensitiveContains(q)
+        }.prefix(5).map { $0 }
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(p.isDark ? 0.48 : 0.16)
+                .ignoresSafeArea()
+                .onTapGesture { controller.closeCompose() }
+
+            VStack(alignment: .leading, spacing: 0) {
+                // Header + segmented channel toggle
+                HStack(spacing: 12) {
+                    Text("New Message")
+                        .font(DreamFont.sans(14.5, weight: .semibold))
+                        .foregroundStyle(p.text)
+
+                    HStack(spacing: 2) {
+                        ForEach(ComposeChannel.allCases) { ch in
+                            let active = channel == ch
+                            Button {
+                                channel = ch
+                            } label: {
+                                HStack(spacing: 5) {
+                                    SourceTile(source: ch == .outlook ? .outlook : .teams, size: 13)
+                                    Text(ch.rawValue)
+                                        .font(DreamFont.sans(11.5, weight: active ? .medium : .regular))
+                                        .foregroundStyle(active ? p.text : p.dim)
+                                }
+                                .padding(.horizontal, 9)
+                                .frame(height: 23)
+                                .background(active ? p.appRaised : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                            }
+                            .buttonStyle(DreamPressButtonStyle(scale: 0.98))
+                        }
+                    }
+                    .padding(2)
+                    .background(p.wash)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                    Spacer()
+
+                    Button { controller.closeCompose() } label: {
+                        KeycapBadge(key: "ESC")
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
+                }
+                .padding(.horizontal, 18)
+                .frame(height: 48)
+                .overlay(alignment: .bottom) { Rectangle().fill(p.line).frame(height: 1) }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    if channel == .outlook {
+                        // To row + CC toggle
+                        HStack(spacing: 8) {
+                            Text("To")
+                                .font(DreamFont.sans(12, weight: .medium))
+                                .foregroundStyle(p.faint)
+                                .frame(width: 48, alignment: .leading)
+                            TextField("name@company.com (comma-separated)", text: $toField)
+                                .textFieldStyle(.plain)
+                                .font(DreamFont.sans(13))
+                                .foregroundStyle(p.text)
+                                .focused($toFocused)
+                                .onChange(of: toField) { _, val in
+                                    let token = val.split(separator: ",").last.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+                                    if token.count >= 2 && !token.contains("@") {
+                                        controller.searchComposeContacts(query: token)
+                                    }
+                                }
+                            if !showCC {
+                                Button("CC") { showCC = true }
+                                    .font(DreamFont.sans(11.5))
+                                    .foregroundStyle(p.faint)
+                                    .buttonStyle(DreamPressButtonStyle())
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .overlay(alignment: .bottom) { Rectangle().fill(p.lineSubtle).frame(height: 1) }
+
+                        if !contactSuggestions.isEmpty {
+                            HStack(spacing: 6) {
+                                ForEach(contactSuggestions) { person in
+                                    Button {
+                                        applyContact(person)
+                                    } label: {
+                                        Text("\(person.name) · \(person.email)")
+                                            .font(DreamFont.sans(11))
+                                            .foregroundStyle(p.text)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 8)
+                                            .frame(height: 22)
+                                            .background(p.wash)
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(DreamPressButtonStyle())
+                                }
+                                Spacer()
+                            }
+                        }
+
+                        if showCC {
+                            HStack(spacing: 8) {
+                                Text("CC")
+                                    .font(DreamFont.sans(12, weight: .medium))
+                                    .foregroundStyle(p.faint)
+                                    .frame(width: 48, alignment: .leading)
+                                TextField("Optional CC email addresses", text: $ccField)
+                                    .textFieldStyle(.plain)
+                                    .font(DreamFont.sans(13))
+                                    .foregroundStyle(p.text)
+                            }
+                            .padding(.vertical, 6)
+                            .overlay(alignment: .bottom) { Rectangle().fill(p.lineSubtle).frame(height: 1) }
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("Subject")
+                                .font(DreamFont.sans(12, weight: .medium))
+                                .foregroundStyle(p.faint)
+                                .frame(width: 48, alignment: .leading)
+                            TextField("Subject", text: $subject)
+                                .textFieldStyle(.plain)
+                                .font(DreamFont.sans(13, weight: .medium))
+                                .foregroundStyle(p.text)
+                        }
+                        .padding(.vertical, 6)
+                        .overlay(alignment: .bottom) { Rectangle().fill(p.lineSubtle).frame(height: 1) }
+                    } else {
+                        // Teams target chat / channel picker
+                        HStack(spacing: 8) {
+                            Text("To")
+                                .font(DreamFont.sans(12, weight: .medium))
+                                .foregroundStyle(p.faint)
+                                .frame(width: 36, alignment: .leading)
+
+                            if teamsTargets.isEmpty {
+                                Text("Sync Microsoft Teams first in Connections")
+                                    .font(DreamFont.sans(12.5))
+                                    .foregroundStyle(p.faint)
+                            } else {
+                                Picker("", selection: $selectedTeamsThreadId) {
+                                    ForEach(teamsTargets) { row in
+                                        Text(row.channelOrWorkspace ?? row.senderName).tag(row.id)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .overlay(alignment: .bottom) { Rectangle().fill(p.lineSubtle).frame(height: 1) }
+                    }
+
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $bodyText)
+                            .font(DreamFont.sans(13.5))
+                            .foregroundStyle(p.text)
+                            .scrollContentBackground(.hidden)
+                            .focused($bodyFocused)
+                            .frame(height: 168)
+                            .padding(8)
+
+                        if bodyText.isEmpty {
+                            Text(channel == .outlook ? "Write your email…" : "Write a Teams message…")
+                                .font(DreamFont.sans(13.5))
+                                .foregroundStyle(p.faint)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 10)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .background(p.appSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(bodyFocused ? p.accent.opacity(0.55) : p.line, lineWidth: 1)
+                    )
+
+                    HStack(spacing: 10) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "shield.checkered")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(p.faint)
+                            Text("5s Undo Z safety grace before delivery")
+                                .font(DreamFont.sans(11.5))
+                                .foregroundStyle(p.faint)
+                        }
+                        Spacer()
+
+                        let canSend: Bool = {
+                            guard controller.m365Auth.signedIn, !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                return false
+                            }
+                            if channel == .outlook {
+                                return toField.contains("@")
+                            }
+                            return !selectedTeamsThreadId.isEmpty
+                        }()
+
+                        Button {
+                            sendAction()
+                        } label: {
+                            Text("Send ⌘↵")
+                                .font(DreamFont.sans(12.5, weight: .medium))
+                                .foregroundStyle(canSend ? p.primaryButtonFg : p.faint)
+                                .padding(.horizontal, 14)
+                                .frame(height: 30)
+                                .background(canSend ? p.primaryButtonBg : p.wash)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(DreamPressButtonStyle())
+                        .disabled(!canSend)
+                        .keyboardShortcut(.return, modifiers: .command)
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(18)
+            }
+            .frame(width: 540)
+            .background(p.appRaised)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.line, lineWidth: 0.75))
+            .shadow(color: p.paletteShadow.opacity(0.6), radius: 26, x: 0, y: 14)
+            .padding(.top, 56)
+        }
+        .onAppear {
+            if controller.destination == .teams {
+                channel = .teams
+            }
+            selectedTeamsThreadId = teamsTargets.first?.id ?? ""
+            toFocused = (channel == .outlook)
+            bodyFocused = (channel == .teams)
+        }
+    }
+
+    private func applyContact(_ person: ColleagueContact) {
+        var parts = toField.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+        if !parts.isEmpty { parts.removeLast() }
+        parts.append(person.email)
+        toField = parts.joined(separator: ", ")
+    }
+
+    private func sendAction() {
+        let trimmedBody = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBody.isEmpty else { return }
+        if channel == .outlook {
+            let toList = toField.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+            let ccList = ccField.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+            let subj = subject
+            controller.closeCompose()
+            Task {
+                await controller.sendNewOutlookEmail(to: toList, cc: ccList, subject: subj, body: trimmedBody)
+            }
+        } else if !selectedTeamsThreadId.isEmpty {
+            let targetId = selectedTeamsThreadId
+            controller.closeCompose()
+            Task {
+                await controller.sendComposedTeamsMessage(threadId: targetId, text: trimmedBody)
+            }
+        }
+    }
+}

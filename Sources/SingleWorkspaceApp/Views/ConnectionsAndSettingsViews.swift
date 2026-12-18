@@ -159,7 +159,73 @@ struct ConnectionsView: View {
                                     .frame(height: 32)
                                     .background(p.wash)
                                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(DreamPressButtonStyle())
+                                }
+                            }
+
+                            // Teams Channels Subscription Picker (keeps inbox calm while surfacing key #channels!)
+                            if controller.m365Auth.signedIn {
+                                Divider().overlay(p.lineSubtle)
+
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Text("SUBSCRIBED TEAMS CHANNELS")
+                                            .font(DreamFont.mono(9.5, weight: .medium))
+                                            .tracking(0.8)
+                                            .foregroundStyle(p.faint)
+                                        Spacer()
+                                        if controller.isLoadingChannels {
+                                            CopycatSpinner(size: 10)
+                                        } else {
+                                            Button("Refresh Channels") {
+                                                Task { await controller.loadAvailableTeamsChannels(forceRefresh: true) }
+                                            }
+                                            .font(DreamFont.sans(11.5))
+                                            .foregroundStyle(p.dim)
+                                            .buttonStyle(DreamPressButtonStyle())
+                                        }
+                                    }
+
+                                    if controller.availableTeamsChannels.isEmpty {
+                                        Text("Click \"Refresh Channels\" to pick Microsoft Teams channels (e.g. #General, #Engineering) to mirror in Copycat.")
+                                            .font(DreamFont.sans(12))
+                                            .foregroundStyle(p.faint)
+                                    } else {
+                                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 6)], alignment: .leading, spacing: 6) {
+                                            ForEach(controller.availableTeamsChannels) { ch in
+                                                let subscribed = controller.subscribedChannelIds.contains(ch.id)
+                                                Button {
+                                                    Task { await controller.toggleTeamsChannelSubscription(ch) }
+                                                } label: {
+                                                    HStack(spacing: 6) {
+                                                        Image(systemName: subscribed ? "checkmark.circle.fill" : "plus.circle")
+                                                            .font(.system(size: 11.5))
+                                                            .foregroundStyle(subscribed ? p.accent : p.faint)
+                                                        VStack(alignment: .leading, spacing: 0.5) {
+                                                            Text("#\(ch.displayName)")
+                                                                .font(DreamFont.sans(12, weight: subscribed ? .medium : .regular))
+                                                                .foregroundStyle(p.text)
+                                                                .lineLimit(1)
+                                                            Text(ch.teamName)
+                                                                .font(DreamFont.sans(10.5))
+                                                                .foregroundStyle(p.faint)
+                                                                .lineLimit(1)
+                                                        }
+                                                        Spacer(minLength: 0)
+                                                    }
+                                                    .padding(.horizontal, 9)
+                                                    .padding(.vertical, 6)
+                                                    .background(subscribed ? p.accentSoft : p.appSurface)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                            .strokeBorder(subscribed ? p.accent.opacity(0.45) : p.line, lineWidth: 1)
+                                                    )
+                                                }
+                                                .buttonStyle(DreamPressButtonStyle(scale: 0.98))
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -167,6 +233,11 @@ struct ConnectionsView: View {
                         .background(p.appBg)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+                        .task {
+                            if controller.m365Auth.signedIn && controller.availableTeamsChannels.isEmpty {
+                                await controller.loadAvailableTeamsChannels()
+                            }
+                        }
                     }
 
                     // 2. Local Orca Runtime
@@ -226,18 +297,13 @@ struct ConnectionsView: View {
                                             .foregroundStyle(p.faint)
                                     }
                                     Spacer()
-                                    Button {
-                                        Task { await controller.togglePersonalConnector(conn.source) }
-                                    } label: {
-                                        Text(conn.enabled ? "Disconnect" : "Enable")
-                                            .font(DreamFont.sans(12, weight: .medium))
-                                            .foregroundStyle(conn.enabled ? p.danger : p.text)
-                                            .padding(.horizontal, 11)
-                                            .frame(height: 27)
-                                            .background(conn.enabled ? p.dangerSoft : p.wash)
-                                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    }
-                                    .buttonStyle(.plain)
+                                    Text("Coming soon")
+                                        .font(DreamFont.mono(10.5, weight: .medium))
+                                        .foregroundStyle(p.faint)
+                                        .padding(.horizontal, 9)
+                                        .frame(height: 24)
+                                        .background(p.wash)
+                                        .clipShape(Capsule())
                                 }
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 13)
@@ -331,6 +397,48 @@ struct SettingsView: View {
                         }
                     }
                     .padding(14)
+                    .background(p.appBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+
+                    // Native Attention Controls (High-signal notifications + Dock badge)
+                    VStack(spacing: 0) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("High-signal macOS notifications")
+                                    .font(DreamFont.sans(13.5, weight: .medium))
+                                    .foregroundStyle(p.text)
+                                Text("Only notify on Teams DMs, @mentions, human emails, and blocked Orca agents.")
+                                    .font(DreamFont.sans(12))
+                                    .foregroundStyle(p.faint)
+                            }
+                            Spacer()
+                            Toggle("", isOn: $controller.notificationsEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                        .padding(14)
+
+                        Divider().overlay(p.lineSubtle).padding(.horizontal, 14)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Dock unread count badge")
+                                    .font(DreamFont.sans(13.5, weight: .medium))
+                                    .foregroundStyle(p.text)
+                                Text("Show your Needs reply count on the Copycat Dock icon.")
+                                    .font(DreamFont.sans(12))
+                                    .foregroundStyle(p.faint)
+                            }
+                            Spacer()
+                            Toggle("", isOn: $controller.dockBadgeEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                        .padding(14)
+                    }
                     .background(p.appBg)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(p.line, lineWidth: 1))

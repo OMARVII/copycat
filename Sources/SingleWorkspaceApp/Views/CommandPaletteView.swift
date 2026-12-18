@@ -16,6 +16,10 @@ struct CommandPaletteView: View {
 
     private var commands: [PaletteCommand] {
         let all: [PaletteCommand] = [
+            PaletteCommand(id: "cmd-compose", label: "New Message (Email or Teams)…", hotkey: "C") {
+                controller.closePalette()
+                controller.openCompose()
+            },
             PaletteCommand(id: "cmd-inbox", label: "Go to All Inbox", hotkey: "⌘1") {
                 controller.closePalette()
                 controller.selectInboxRoot()
@@ -33,14 +37,30 @@ struct CommandPaletteView: View {
                 controller.showOnboarding = false
                 controller.destination = .agents
             },
-            PaletteCommand(id: "cmd-connections", label: "Manage Connections", hotkey: "⌘5") {
+            PaletteCommand(id: "cmd-connections", label: "Manage Connections & Channels", hotkey: "⌘5") {
                 controller.closePalette()
                 controller.showOnboarding = false
                 controller.destination = .connections
             },
+            PaletteCommand(id: "cmd-handoff", label: "Hand off thread to Orca Agent…", hotkey: "A") {
+                controller.closePalette()
+                controller.openAgentHandoff()
+            },
+            PaletteCommand(id: "cmd-snooze", label: "Snooze selected conversation…", hotkey: "H") {
+                controller.closePalette()
+                controller.openSnoozePicker()
+            },
             PaletteCommand(id: "cmd-quick-label", label: "Quick label selected conversation…", hotkey: "F") {
                 controller.closePalette()
                 controller.openQuickLabelPicker()
+            },
+            PaletteCommand(id: "cmd-unread", label: "Toggle Read / Unread", hotkey: "U") {
+                controller.closePalette()
+                Task { await controller.toggleUnread() }
+            },
+            PaletteCommand(id: "cmd-filter", label: "Filter current view", hotkey: "/") {
+                controller.closePalette()
+                controller.toggleInlineFilter()
             },
             PaletteCommand(id: "cmd-new-folder", label: "New Label / Folder…", hotkey: "⌘⇧N") {
                 controller.closePalette()
@@ -139,7 +159,10 @@ struct CommandPaletteView: View {
                         }
                         .onSubmit { executeSelected() }
 
-                    KeycapBadge(key: "ESC")
+                    Button { controller.closePalette() } label: {
+                        KeycapBadge(key: "ESC")
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
                 }
                 .padding(.horizontal, 18)
                 .frame(height: 52)
@@ -157,7 +180,7 @@ struct CommandPaletteView: View {
                     let estimatedHeight = CGFloat(visibleThreadHits.count * 38 + commands.count * 38)
                         + CGFloat((!visibleThreadHits.isEmpty ? 28 : 0) + (!visibleThreadHits.isEmpty && !commands.isEmpty ? 28 : 0) + 14)
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 2) {
+                        LazyVStack(alignment: .leading, spacing: 2) {
                             if !visibleThreadHits.isEmpty {
                                 sectionLabel("CONVERSATIONS")
                                 ForEach(Array(visibleThreadHits.enumerated()), id: \.element.id) { idx, row in
@@ -177,15 +200,20 @@ struct CommandPaletteView: View {
                                                 .foregroundStyle(p.faint)
                                                 .lineLimit(1)
                                         }
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 38)
-                                        .background(selected ? p.wash : Color.clear)
-                                        .overlay(alignment: .leading) {
-                                            if selected { Rectangle().fill(p.accent).frame(width: 2) }
-                                        }
+                                        .padding(.horizontal, 12)
+                                        .frame(height: 36)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                                .fill(selected ? p.rowSelected : Color.clear)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                                .strokeBorder(selected ? p.line : Color.clear, lineWidth: 1)
+                                        )
+                                        .padding(.horizontal, 8)
                                         .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(DreamPressButtonStyle(scale: 0.99))
                                 }
                             }
 
@@ -197,9 +225,9 @@ struct CommandPaletteView: View {
                                     let combinedIndex = visibleThreadHits.count + idx
                                     let selected = combinedIndex == clampedSelectionIndex
                                     Button(action: cmd.run) {
-                                        HStack(spacing: 14) {
+                                        HStack(spacing: 12) {
                                             Text("›")
-                                                .font(DreamFont.sans(14, weight: .medium))
+                                                .font(DreamFont.sans(14, weight: .semibold))
                                                 .foregroundStyle(selected ? p.accent : p.faint)
                                                 .frame(width: 12)
                                             Text(cmd.label)
@@ -210,21 +238,31 @@ struct CommandPaletteView: View {
                                                 KeycapBadge(key: cmd.hotkey)
                                             }
                                         }
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 38)
-                                        .background(selected ? p.wash : Color.clear)
-                                        .overlay(alignment: .leading) {
-                                            if selected { Rectangle().fill(p.accent).frame(width: 2) }
-                                        }
+                                        .padding(.horizontal, 12)
+                                        .frame(height: 36)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                                .fill(selected ? p.rowSelected : Color.clear)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                                .strokeBorder(selected ? p.line : Color.clear, lineWidth: 1)
+                                        )
+                                        .padding(.horizontal, 8)
                                         .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(DreamPressButtonStyle(scale: 0.99))
                                 }
                             }
                         }
                         .padding(.vertical, 6)
                     }
-                    .frame(height: min(318, estimatedHeight))
+                    .frame(height: min(336, estimatedHeight))
+                    .onChange(of: controller.paletteSelectionIndex) { _, raw in
+                        if totalSelectableCount > 0 && raw >= totalSelectableCount {
+                            controller.paletteSelectionIndex = totalSelectableCount - 1
+                        }
+                    }
                 }
 
                 HStack(spacing: 18) {
@@ -248,7 +286,7 @@ struct CommandPaletteView: View {
             .frame(width: 520)
             .background(p.appRaised)
             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(p.lineStrong, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(p.line, lineWidth: 0.75))
             .shadow(color: p.paletteShadow.opacity(0.6), radius: 24, x: 0, y: 12)
             .padding(.top, 64)
         }
@@ -266,16 +304,7 @@ struct CommandPaletteView: View {
     }
 
     private func openHit(_ row: InboxRowSummary) {
-        controller.closePalette()
-        controller.showOnboarding = false
-        if row.source == .orca {
-            controller.destination = .agents
-            controller.orcaViewMode = .agentChats
-            controller.selectedOrcaSessionId = row.id
-        } else {
-            controller.destination = .inbox
-        }
-        Task { await controller.openThread(id: row.id) }
+        controller.jumpToThread(id: row.id)
     }
 
     private func executeSelected() {

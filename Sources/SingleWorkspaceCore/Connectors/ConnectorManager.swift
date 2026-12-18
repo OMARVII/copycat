@@ -38,25 +38,23 @@ public actor ConnectorRegistry {
     public init(database: LocalDatabase, keychain: KeychainStore = KeychainStore()) {
         self.database = database
         self.keychain = keychain
-        let hasWhatsApp = keychain.read(account: "connector.whatsapp") != nil
-        let hasGmail = keychain.read(account: "connector.gmail") != nil
         self.states = [
             .orca: ConnectorHealth(source: .orca, enabled: true, state: .syncing, subtitle: "Checking local Orca runtime…", lastSyncedAt: nil, itemCount: 0),
             .teams: ConnectorHealth(source: .teams, enabled: false, state: .disconnected, subtitle: "Connect an M365 MCP server to sync & send Teams messages", lastSyncedAt: nil, itemCount: 0),
             .outlook: ConnectorHealth(source: .outlook, enabled: false, state: .disconnected, subtitle: "Connect an M365 MCP server to sync & reply to Outlook mail", lastSyncedAt: nil, itemCount: 0),
             .whatsapp: ConnectorHealth(
                 source: .whatsapp,
-                enabled: hasWhatsApp,
-                state: hasWhatsApp ? .live : .disconnected,
-                subtitle: hasWhatsApp ? "Personal plugin enabled · awaiting linked device bridge" : "Off by default · 0 MB RAM when disabled",
+                enabled: false,
+                state: .disconnected,
+                subtitle: "Opt-in plugin slot · local bridge adapter coming soon (0 MB RAM)",
                 lastSyncedAt: nil,
                 itemCount: 0
             ),
             .gmail: ConnectorHealth(
                 source: .gmail,
-                enabled: hasGmail,
-                state: hasGmail ? .live : .disconnected,
-                subtitle: hasGmail ? "Personal plugin enabled · awaiting Google OAuth" : "Off by default · 0 MB RAM when disabled",
+                enabled: false,
+                state: .disconnected,
+                subtitle: "Opt-in plugin slot · personal Gmail OAuth coming soon (0 MB RAM)",
                 lastSyncedAt: nil,
                 itemCount: 0
             )

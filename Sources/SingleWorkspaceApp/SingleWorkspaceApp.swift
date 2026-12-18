@@ -2,8 +2,65 @@ import AppKit
 import SingleWorkspaceCore
 import SwiftUI
 
+@MainActor
+final class CopycatAppDelegate: NSObject, NSApplicationDelegate {
+    static var openMainWindowHandler: (@MainActor () -> Void)?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        // Fallback safety net if SwiftUI scene deferred main window behind MenuBarExtra
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            if !NSApp.windows.contains(where: { $0.canBecomeMain && $0.isVisible }) {
+                Self.openMainWindowHandler?()
+            }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            if let existing = NSApp.windows.first(where: { $0.canBecomeMain }) {
+                existing.makeKeyAndOrderFront(nil)
+            } else {
+                Self.openMainWindowHandler?()
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
+}
+
+private struct MenuBarLabelView: View {
+    @Bindable var controller: WorkspaceController
+    @Environment(\.openWindow) private var openWindow
+    @State private var didEnsureLaunchWindow = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "cat.fill")
+            if controller.needsYouCount > 0 {
+                Text("\(controller.needsYouCount)")
+                    .monospacedDigit()
+            }
+        }
+        .task {
+            CopycatAppDelegate.openMainWindowHandler = {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            guard !didEnsureLaunchWindow else { return }
+            didEnsureLaunchWindow = true
+            if !NSApp.windows.contains(where: { $0.canBecomeMain && $0.isVisible }) {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+}
+
 @main
 struct SingleWorkspaceApp: App {
+    @NSApplicationDelegateAdaptor(CopycatAppDelegate.self) private var appDelegate
     @State private var controller = WorkspaceController()
 
     init() {
@@ -12,15 +69,22 @@ struct SingleWorkspaceApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Copycat") {
+        Window("Copycat", id: "main") {
             RootShellView(controller: controller)
                 .frame(minWidth: 900, minHeight: 580)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 740)
+        .defaultLaunchBehavior(.presented)
+        .restorationBehavior(.disabled)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button("New Message…") {
+                    controller.openCompose()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
                 Button("Command Palette…") {
                     controller.togglePalette()
                 }
@@ -28,6 +92,7 @@ struct SingleWorkspaceApp: App {
             }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {
+                    controller.dismissAllOverlays()
                     controller.showOnboarding = false
                     controller.destination = .settings
                 }
@@ -50,12 +115,14 @@ struct SingleWorkspaceApp: App {
                 .keyboardShortcut("3", modifiers: .command)
 
                 Button("Agents") {
+                    controller.dismissAllOverlays()
                     controller.showOnboarding = false
                     controller.destination = .agents
                 }
                 .keyboardShortcut("4", modifiers: .command)
 
                 Button("Connections") {
+                    controller.dismissAllOverlays()
                     controller.showOnboarding = false
                     controller.destination = .connections
                 }
@@ -101,29 +168,10 @@ struct SingleWorkspaceApp: App {
         }
 
         MenuBarExtra {
-            Text("Needs reply: \(controller.needsYouCount)")
-            Text("Active agents: \(controller.activeOrcaAttentionCount)")
-            Divider()
-            Button("Open Copycat") {
-                NSApp.activate(ignoringOtherApps: true)
-                NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
-            }
-            Button("Sync Now") {
-                Task { await controller.syncAllNow() }
-            }
-            Divider()
-            Button("Quit Copycat") {
-                NSApplication.shared.terminate(nil)
-            }
-            .keyboardShortcut("q", modifiers: .command)
+            MenuBarPopoverView(controller: controller)
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "cat.fill")
-                if controller.needsYouCount > 0 {
-                    Text("\(controller.needsYouCount)")
-                        .monospacedDigit()
-                }
-            }
+            MenuBarLabelView(controller: controller)
         }
+        .menuBarExtraStyle(.window)
     }
 }

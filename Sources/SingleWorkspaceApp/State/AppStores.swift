@@ -8,17 +8,20 @@ public struct ToastPayload: Identifiable, Equatable, Sendable {
     public let id = UUID()
     public let message: String
     public let isError: Bool
+    public let isPendingOutbox: Bool
     public let undoActionId: String?
     public let undoBucketRestore: (threadId: String, previousBucket: InboxBucket)?
 
     public init(
         message: String,
         isError: Bool = false,
+        isPendingOutbox: Bool = false,
         undoActionId: String? = nil,
         undoBucketRestore: (threadId: String, previousBucket: InboxBucket)? = nil
     ) {
         self.message = message
         self.isError = isError
+        self.isPendingOutbox = isPendingOutbox
         self.undoActionId = undoActionId
         self.undoBucketRestore = undoBucketRestore
     }
@@ -26,6 +29,13 @@ public struct ToastPayload: Identifiable, Equatable, Sendable {
     public static func == (lhs: ToastPayload, rhs: ToastPayload) -> Bool {
         lhs.id == rhs.id && lhs.message == rhs.message && lhs.isError == rhs.isError && lhs.undoActionId == rhs.undoActionId
     }
+}
+
+public enum UndoEntry: Sendable {
+    case bucket(threadId: String, previousBucket: InboxBucket, hadSnoozeUntil: Date?)
+    case star(threadId: String, previousStarred: Bool)
+    case folder(threadId: String, previousFolderId: String?)
+    case unread(threadId: String, previousUnread: Bool)
 }
 
 public struct KeyHUDPayload: Identifiable, Equatable, Sendable {
@@ -97,7 +107,7 @@ public final class WorkspaceController {
     public var showOnboarding: Bool = false
     public var showShortcutsOverlay: Bool = false
 
-    // Slack/Gmail-Style Labels, Auto-Remember Rules & Quick Picker
+    // Slack/Gmail-Style Labels, Auto-Remember Rules, Snooze, Compose & Agent Handoff
     public var folders: [InboxFolder] = []
     public var folderRules: [FolderRule] = []
     public var selectedFolderId: String? = nil
@@ -106,7 +116,17 @@ public final class WorkspaceController {
     public var isCreatingFolderInline: Bool = false
     public var newFolderNameInput: String = ""
     public var quickLabelTargetRow: InboxRowSummary? = nil
+    public var quickLabelSelectedIndex: Int = 0
+    public var snoozeTargetRow: InboxRowSummary? = nil
+    public var handoffSourceThread: ThreadDetail? = nil
+    public var isComposeOpen: Bool = false
     public var collapsedInboxSections: Set<String> = []
+
+    // Inline Quick Filter (`/`) + Unread Filter + Daily Triage Counter
+    public var inlineFilterActive: Bool = false
+    public var inlineFilterQuery: String = ""
+    public var unreadOnlyFilter: Bool = false
+    public var clearedTodayCount: Int = 0
 
     // Inbox list state (lightweight row summaries only)
     public var activeBucket: InboxBucket = .needsYou
@@ -115,17 +135,61 @@ public final class WorkspaceController {
     public var rows: [InboxRowSummary] = []
     public var allWorkRows: [InboxRowSummary] = []
     public var selectedRowIndex: Int = 0
+    public var selectedThreadId: String? = nil
     public var openThreadId: String? = nil
 
     // Hydrated active thread state (instant swap from bounded LRU cache)
     public var activeThread: ThreadDetail? = nil
+    public var activeThreadAttachments: [MailAttachmentSummary] = []
+    public var isHydratingThread: Bool = false
     public var draftText: String = ""
     public var outlookReplyAll: Bool = false
     public var composerExpanded: Bool = false
+    public var focusComposerToken: Int = 0
     public var agentReplyText: String = ""
     public var showRawTerminal: Bool = false
     public var isLoadingTerminal: Bool = false
-    public var isSendingReply: Bool = false
+    public var sendingThreadIds: Set<String> = []
+
+    public func isSending(threadId: String) -> Bool {
+        sendingThreadIds.contains(threadId)
+    }
+
+    // Teams Channels, Upcoming Meetings, Contacts & Native Notifications
+    public var availableTeamsChannels: [TeamsChannelDescriptor] = []
+    public var subscribedChannelIds: Set<String> = []
+    public var isLoadingChannels: Bool = false
+    public var upcomingEvents: [CalendarEventSummary] = []
+    public var knownContacts: [ColleagueContact] = []
+    public var notificationsEnabled: Bool = UserDefaults.standard.object(forKey: "sw.notificationsEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(notificationsEnabled, forKey: "sw.notificationsEnabled") }
+    }
+    public var dockBadgeEnabled: Bool = UserDefaults.standard.object(forKey: "sw.dockBadgeEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(dockBadgeEnabled, forKey: "sw.dockBadgeEnabled")
+            NotificationBridge.shared.updateDockBadge(count: needsYouCount, enabled: dockBadgeEnabled)
+        }
+    }
+
+    public var hasAnyModalOpen: Bool {
+        isPaletteOpen || isOAuthModalVisible || quickLabelTargetRow != nil
+            || snoozeTargetRow != nil || handoffSourceThread != nil
+            || isComposeOpen || showShortcutsOverlay || showOnboarding
+    }
+
+    public var nextUpcomingMeeting: CalendarEventSummary? {
+        let now = Date()
+        return upcomingEvents.first { $0.endAt > now && $0.startAt.timeIntervalSince(now) <= 3 * 3600 }
+    }
+
+    public func shortMeetingCountdown(for event: CalendarEventSummary) -> String {
+        let mins = Int(round(event.startAt.timeIntervalSinceNow / 60.0))
+        if mins <= 0 { return "Live now" }
+        if mins < 60 { return "In \(mins)m" }
+        let hrs = mins / 60
+        let rem = mins % 60
+        return rem > 0 ? "In \(hrs)h \(rem)m" : "In \(hrs)h"
+    }
 
     // Orca Project-Grouped & Dual View State
     public var orcaViewMode: OrcaViewMode = .agentChats
@@ -178,14 +242,19 @@ public final class WorkspaceController {
     private var detailCacheOrder: [String] = []
     private let maxCachedThreads = 40
 
-    // Per-thread unsent reply drafts so switching conversations never wipes half-typed replies
+    // Per-thread unsent reply drafts & persistent 20-entry triage undo stack
     private var unsentDrafts: [String: String] = [:]
+    private var undoStack: [UndoEntry] = []
+    private var knownNotifiedRowStamps: [String: Double] = [:]
+    private var didSeedNotificationBaseline: Bool = false
 
     private var toastDismissTask: Task<Void, Never>?
     private var hudDismissTask: Task<Void, Never>?
     private var syncLoopTask: Task<Void, Never>?
     private var activeTerminalPollTask: Task<Void, Never>?
     private var signInTask: Task<Void, Never>?
+    private var paletteSearchTask: Task<Void, Never>?
+    private var peopleSearchTask: Task<Void, Never>?
     private var occlusionObserver: NSObjectProtocol?
     private let inMemoryMode: Bool
 
@@ -212,27 +281,57 @@ public final class WorkspaceController {
     public func bootstrap() async {
         if !inMemoryMode {
             try? await database.purgeLegacyDemoData()
+            NotificationBridge.shared.configureIfBundled()
+            NotificationBridge.shared.onOpenThread = { [weak self] threadId in
+                self?.jumpToThread(id: threadId)
+            }
         }
         discoveredMCPServers = await m365MCP.discoveredLocalServers()
+        subscribedChannelIds = await m365MCP.subscribedChannelIds()
         m365Auth = await m365MCP.authStatus()
         mcpServerURLInput = m365Auth.configuredURL
         await reloadAll()
 
-        async let orcaTask: Void = syncOrcaLive(silent: true)
-        async let m365Task: Void = syncM365(silent: true)
-        _ = await (orcaTask, m365Task)
-
-        // Show calm first-run onboarding ONLY for brand-new installs that haven't dismissed it yet
-        if !inMemoryMode {
-            let completed = UserDefaults.standard.bool(forKey: Self.onboardingCompletedKey)
-            if !completed && !m365Auth.signedIn && !orcaRuntimeConnected {
-                showOnboarding = true
-            }
-        }
-
         refreshTelemetry()
         startAdaptiveBackgroundSync()
         observeWindowOcclusion()
+
+        // Run local Orca sync immediately — never block UI or Orca on macOS Keychain IPC.
+        let orcaTask = Task { [weak self] in
+            await self?.syncOrcaLive(silent: true)
+        }
+
+        // Hydrate Keychain OAuth session off the main thread, then run live Teams/Outlook sync.
+        let m365Task = Task { [weak self] in
+            guard let self, !self.inMemoryMode else { return }
+            await self.m365MCP.restoreStoredSession()
+            self.m365Auth = await self.m365MCP.authStatus()
+            self.mcpServerURLInput = self.m365Auth.configuredURL
+            await self.syncM365(silent: true)
+        }
+
+        await orcaTask.value
+
+        // Seed baseline timestamps after local + Orca boot so only genuinely NEW arrivals notify.
+        for r in allWorkRows {
+            knownNotifiedRowStamps[r.id] = r.updatedAt.timeIntervalSince1970
+        }
+        didSeedNotificationBaseline = true
+        NotificationBridge.shared.updateDockBadge(count: needsYouCount, enabled: dockBadgeEnabled)
+
+        // Check onboarding only after M365 token restore finishes (non-blocking for main window).
+        Task { [weak self] in
+            await m365Task.value
+            guard let self, !self.inMemoryMode else { return }
+            for r in self.allWorkRows where self.knownNotifiedRowStamps[r.id] == nil {
+                self.knownNotifiedRowStamps[r.id] = r.updatedAt.timeIntervalSince1970
+            }
+            NotificationBridge.shared.updateDockBadge(count: self.needsYouCount, enabled: self.dockBadgeEnabled)
+            let completed = UserDefaults.standard.bool(forKey: Self.onboardingCompletedKey)
+            if !completed && !self.m365Auth.signedIn && !self.orcaRuntimeConnected {
+                self.showOnboarding = true
+            }
+        }
     }
 
     public func completeOnboarding() {
@@ -252,10 +351,65 @@ public final class WorkspaceController {
         syncLoopTask?.cancel()
         activeTerminalPollTask?.cancel()
         signInTask?.cancel()
+        paletteSearchTask?.cancel()
+        peopleSearchTask?.cancel()
         toastDismissTask?.cancel()
         hudDismissTask?.cancel()
         if let occlusionObserver {
             NotificationCenter.default.removeObserver(occlusionObserver)
+        }
+    }
+
+    public func focusReplyComposer() {
+        composerExpanded = true
+        focusComposerToken &+= 1
+    }
+
+    public func dismissAllOverlays() {
+        isPaletteOpen = false
+        quickLabelTargetRow = nil
+        snoozeTargetRow = nil
+        handoffSourceThread = nil
+        isComposeOpen = false
+        showShortcutsOverlay = false
+    }
+
+    /// Jumps directly to any thread while preserving the right dedicated workspace (Teams/Outlook/Agents split pane).
+    public func jumpToThread(id: String) {
+        dismissAllOverlays()
+        showOnboarding = false
+        guard let row = allWorkRows.first(where: { $0.id == id }) else {
+            Task { await openThread(id: id) }
+            return
+        }
+        switch row.source {
+        case .orca:
+            destination = .agents
+            orcaViewMode = .agentChats
+            selectedOrcaSessionId = row.id
+            if !filteredOrcaSessions.contains(where: { $0.id == row.id }) {
+                orcaAgentFilter = .all
+            }
+            Task { await openThread(id: row.id) }
+        case .teams:
+            destination = .teams
+            activeBucket = row.bucket
+            selectedFolderId = nil
+            starredOnlyFilter = false
+            applyLocalFilter()
+            Task { await openThread(id: row.id) }
+        case .outlook:
+            destination = .outlook
+            activeBucket = row.bucket
+            selectedFolderId = nil
+            starredOnlyFilter = false
+            applyLocalFilter()
+            Task { await openThread(id: row.id) }
+        default:
+            destination = .inbox
+            activeBucket = row.bucket
+            applyLocalFilter()
+            Task { await openThread(id: row.id) }
         }
     }
 
@@ -329,16 +483,20 @@ public final class WorkspaceController {
     }
 
     public func selectInboxRoot() {
+        dismissAllOverlays()
         showOnboarding = false
         destination = .inbox
         selectedFolderId = nil
         starredOnlyFilter = false
+        inlineFilterQuery = ""
+        inlineFilterActive = false
         selectedRowIndex = 0
         closeThread()
         applyLocalFilter()
     }
 
     public func selectStarred() {
+        dismissAllOverlays()
         showOnboarding = false
         destination = .inbox
         selectedFolderId = nil
@@ -349,6 +507,7 @@ public final class WorkspaceController {
     }
 
     public func selectFolder(_ folderId: String) {
+        dismissAllOverlays()
         showOnboarding = false
         destination = .inbox
         selectedFolderId = folderId
@@ -397,6 +556,8 @@ public final class WorkspaceController {
     }
 
     public func assignThread(_ threadId: String, toFolder folderId: String?) async {
+        let prevFolderId = allWorkRows.first(where: { $0.id == threadId })?.folderId
+        pushUndo(.folder(threadId: threadId, previousFolderId: prevFolderId))
         try? await database.assignFolder(threadId: threadId, folderId: folderId)
         invalidateDetailCache(id: threadId)
         if let idx = allWorkRows.firstIndex(where: { $0.id == threadId }) {
@@ -415,9 +576,11 @@ public final class WorkspaceController {
     }
 
     public func toggleStar(threadId: String? = nil) async {
-        guard let id = threadId ?? openThreadId ?? rows[safe: selectedRowIndex]?.id,
+        guard let id = resolveTargetThreadId(explicit: threadId),
               let idx = allWorkRows.firstIndex(where: { $0.id == id }) else { return }
-        let nextVal = !allWorkRows[idx].isStarred
+        let prev = allWorkRows[idx].isStarred
+        let nextVal = !prev
+        pushUndo(.star(threadId: id, previousStarred: prev))
         try? await database.setStarred(threadId: id, isStarred: nextVal)
         invalidateDetailCache(id: id)
         allWorkRows[idx].isStarred = nextVal
@@ -427,6 +590,57 @@ public final class WorkspaceController {
         }
         applyLocalFilter()
         showKeyHUD("S", nextVal ? "Starred" : "Unstarred")
+    }
+
+    public func toggleUnread(threadId: String? = nil) async {
+        guard let id = resolveTargetThreadId(explicit: threadId),
+              let idx = allWorkRows.firstIndex(where: { $0.id == id }) else { return }
+        let prev = allWorkRows[idx].isUnread
+        let nextVal = !prev
+        pushUndo(.unread(threadId: id, previousUnread: prev))
+        try? await database.setUnread(threadId: id, isUnread: nextVal)
+        invalidateDetailCache(id: id)
+        allWorkRows[idx].isUnread = nextVal
+        if openThreadId == id, let refreshed = try? await database.fetchThreadDetail(id: id) {
+            cacheDetail(refreshed)
+            activeThread = refreshed
+        }
+        applyLocalFilter()
+        showKeyHUD("U", nextVal ? "Marked unread" : "Marked read")
+
+        // Two-way Outlook read-state sync
+        let row = allWorkRows[idx]
+        if row.source == .outlook, let extId = row.externalId, !extId.isEmpty {
+            let mcp = self.m365MCP
+            Task { await mcp.markOutlookMailRead(messageId: extId, isRead: !nextVal) }
+        }
+    }
+
+    /// Resolves the target thread for triage shortcuts strictly from the currently visible surface
+    /// (prevents Unified Flow or Connections/Settings from ever mutating a hidden Inbox row!).
+    public func resolveTargetThreadId(explicit: String?) -> String? {
+        if let explicit { return explicit }
+        switch destination {
+        case .connections, .settings:
+            return nil
+        case .agents:
+            if orcaViewMode == .unifiedFlow {
+                return unifiedReplyTargetId ?? filteredOrcaSessions.first?.id
+            }
+            return selectedOrcaSessionId ?? activeThread?.id
+        case .inbox, .teams, .outlook:
+            if let openId = openThreadId, activeThread?.id == openId {
+                return openId
+            }
+            return selectedThreadId ?? visibleOrderedRows[safe: selectedRowIndex]?.id ?? rows.first?.id
+        }
+    }
+
+    private func pushUndo(_ entry: UndoEntry) {
+        undoStack.append(entry)
+        if undoStack.count > 20 {
+            undoStack.removeFirst()
+        }
     }
 
     public var activeOrcaAttentionCount: Int {
@@ -462,11 +676,14 @@ public final class WorkspaceController {
     }
 
     public func selectTeamsView() {
+        dismissAllOverlays()
         showOnboarding = false
         destination = .teams
         selectedFolderId = nil
         starredOnlyFilter = false
         activeSourceFilter = nil
+        inlineFilterQuery = ""
+        inlineFilterActive = false
         selectedRowIndex = 0
         closeThread()
         applyLocalFilter()
@@ -474,11 +691,14 @@ public final class WorkspaceController {
     }
 
     public func selectOutlookView() {
+        dismissAllOverlays()
         showOnboarding = false
         destination = .outlook
         selectedFolderId = nil
         starredOnlyFilter = false
         activeSourceFilter = nil
+        inlineFilterQuery = ""
+        inlineFilterActive = false
         selectedRowIndex = 0
         closeThread()
         applyLocalFilter()
@@ -496,12 +716,15 @@ public final class WorkspaceController {
 
     public func ensureSplitSelection() {
         guard isSplitChannelDestination else { return }
-        if let currentId = openThreadId, rows.contains(where: { $0.id == currentId }) {
+        let ordered = visibleOrderedRows
+        if let currentId = openThreadId, ordered.contains(where: { $0.id == currentId }) {
             return
         }
-        if let first = rows[safe: selectedRowIndex] ?? rows.first {
+        if let first = ordered.first {
+            selectedThreadId = first.id
             Task { await openThread(id: first.id) }
         } else {
+            selectedThreadId = nil
             closeThread()
         }
     }
@@ -514,16 +737,241 @@ public final class WorkspaceController {
         }
     }
 
+    /// Canonical row order matching visual sections in All Inbox (`By Source`) and Teams (`DMs · Group Chats · Channels`),
+    /// skipping rows inside collapsed sections so J/K stepping always matches screen order.
+    public var visibleOrderedRows: [InboxRowSummary] {
+        guard !rows.isEmpty else { return [] }
+        let isCustomCollection = destination == .inbox && (starredOnlyFilter || selectedFolderId != nil)
+        if destination == .inbox && !isCustomCollection && inboxGroupingMode == .bySource && activeSourceFilter == nil {
+            let order: [SourceKind] = [.teams, .outlook, .orca, .whatsapp, .gmail]
+            var out: [InboxRowSummary] = []
+            for src in order {
+                let secId = "src-\(src.rawValue)"
+                if collapsedInboxSections.contains(secId) { continue }
+                out.append(contentsOf: rows.filter { $0.source == src })
+            }
+            return out
+        }
+        if destination == .teams {
+            let dms = rows.filter { $0.recipientType != "channel" && $0.channelOrWorkspace == nil }
+            let groups = rows.filter { $0.recipientType != "channel" && $0.channelOrWorkspace != nil }
+            let channels = rows.filter { $0.recipientType == "channel" }
+            var out: [InboxRowSummary] = []
+            if !collapsedInboxSections.contains("teams-dm") { out.append(contentsOf: dms) }
+            if !collapsedInboxSections.contains("teams-grp") { out.append(contentsOf: groups) }
+            if !collapsedInboxSections.contains("teams-ch") { out.append(contentsOf: channels) }
+            return out
+        }
+        return rows
+    }
+
     public func openQuickLabelPicker(for row: InboxRowSummary? = nil) {
         let target: InboxRowSummary? = row
-            ?? activeThread?.summary
-            ?? rows[safe: selectedRowIndex]
+            ?? resolveTargetThreadId(explicit: nil).flatMap { id in allWorkRows.first(where: { $0.id == id }) }
         guard let target else { return }
-        quickLabelTargetRow = target
+        dismissAllOverlays()
+        quickLabelSelectedIndex = 0
+        withAnimation(DreamMotion.modalEnter) {
+            quickLabelTargetRow = target
+        }
     }
 
     public func closeQuickLabelPicker() {
-        quickLabelTargetRow = nil
+        withAnimation(DreamMotion.modalExit) {
+            quickLabelTargetRow = nil
+        }
+    }
+
+    // MARK: - Snooze (`H`), Human <-> Orca Agent Handoff (`A`), & Quick Compose (`C`)
+
+    public func openSnoozePicker(for row: InboxRowSummary? = nil) {
+        let target: InboxRowSummary? = row
+            ?? resolveTargetThreadId(explicit: nil).flatMap { id in allWorkRows.first(where: { $0.id == id }) }
+        guard let target else { return }
+        dismissAllOverlays()
+        withAnimation(DreamMotion.modalEnter) {
+            snoozeTargetRow = target
+        }
+    }
+
+    public func closeSnoozePicker() {
+        withAnimation(DreamMotion.modalExit) {
+            snoozeTargetRow = nil
+        }
+    }
+
+    public func snoozeThread(_ threadId: String, preset: SnoozePreset) async {
+        closeSnoozePicker()
+        guard let current = allWorkRows.first(where: { $0.id == threadId }) else { return }
+        let wakeAt = preset.wakeDate()
+        pushUndo(.bucket(threadId: threadId, previousBucket: current.bucket, hadSnoozeUntil: current.snoozeUntil))
+        try? await database.snoozeThread(threadId: threadId, until: wakeAt)
+        invalidateDetailCache(id: threadId)
+        clearedTodayCount += 1
+        showKeyHUD("H", "Snoozed · \(SnoozePreset.shortWakeLabel(for: wakeAt))")
+        showToast(ToastPayload(message: "Snoozed until \(SnoozePreset.shortWakeLabel(for: wakeAt))", undoBucketRestore: (threadId, current.bucket)))
+
+        let wasOpen = openThreadId == threadId
+        await reloadAll()
+        if wasOpen {
+            await advanceAfterClosingCurrentThread()
+        }
+    }
+
+    public func openAgentHandoff(for thread: ThreadDetail? = nil) {
+        let target = thread ?? activeThread
+        guard let target, target.summary.source != .orca else { return }
+        dismissAllOverlays()
+        withAnimation(DreamMotion.modalEnter) {
+            handoffSourceThread = target
+        }
+    }
+
+    public func closeAgentHandoff() {
+        withAnimation(DreamMotion.modalExit) {
+            handoffSourceThread = nil
+        }
+    }
+
+    public func dispatchHandoffToAgent(humanThread: ThreadDetail, agentThreadId: String, prompt: String) async {
+        closeAgentHandoff()
+        try? await database.linkThreads(humanThreadId: humanThread.id, agentThreadId: agentThreadId)
+        invalidateDetailCache(id: humanThread.id)
+        invalidateDetailCache(id: agentThreadId)
+        await sendAgentReply(threadId: agentThreadId, text: prompt)
+        await reloadAll()
+        if let refreshed = try? await database.fetchThreadDetail(id: humanThread.id), openThreadId == humanThread.id {
+            cacheDetail(refreshed)
+            activeThread = refreshed
+        }
+    }
+
+    /// From a linked Orca agent thread, pre-fills the linked Teams/Outlook composer with the agent's latest update (zero auto-send!).
+    public func draftUpdateFromAgent(_ agentThread: ThreadDetail) {
+        guard let linkedId = agentThread.summary.linkedThreadId else { return }
+        let latestReply = agentThread.messages.last(where: { !$0.isFromUser })?.body
+            ?? agentThread.summary.preview
+        let branchNote = agentThread.summary.branchName.map { " (branch `\($0)`)" } ?? ""
+        let draft = "Update\(branchNote): \(OrcaBridge.cleanPreviewText(latestReply, maxLength: 360))"
+        unsentDrafts[linkedId] = draft
+        jumpToThread(id: linkedId)
+        Task {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            await MainActor.run {
+                if self.openThreadId == linkedId {
+                    self.draftText = draft
+                    self.focusReplyComposer()
+                }
+            }
+        }
+    }
+
+    public func openCompose() {
+        dismissAllOverlays()
+        rebuildKnownContacts()
+        withAnimation(DreamMotion.modalEnter) {
+            isComposeOpen = true
+        }
+    }
+
+    public func closeCompose() {
+        withAnimation(DreamMotion.modalExit) {
+            isComposeOpen = false
+        }
+    }
+
+    private func rebuildKnownContacts() {
+        var map: [String: ColleagueContact] = [:]
+        for c in knownContacts { map[c.id] = c }
+        for row in allWorkRows where row.source == .outlook || row.source == .teams {
+            if let target = row.recipientTarget, target.contains("@"), !target.contains(",") {
+                let c = ColleagueContact(name: row.senderName, email: target)
+                map[c.id] = c
+            }
+        }
+        knownContacts = map.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    public func searchComposeContacts(query: String) {
+        peopleSearchTask?.cancel()
+        peopleSearchTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let fetched = await self.m365MCP.searchPeople(query: query)
+            guard !Task.isCancelled, !fetched.isEmpty else { return }
+            await MainActor.run {
+                var map: [String: ColleagueContact] = [:]
+                for c in self.knownContacts { map[c.id] = c }
+                for c in fetched { map[c.id] = c }
+                self.knownContacts = map.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            }
+        }
+    }
+
+    public func sendNewOutlookEmail(to: [String], cc: [String], subject: String, body: String) async {
+        guard await m365MCP.isSignedIn() else {
+            showToast(ToastPayload(message: "Sign in to Microsoft 365 in Connections to send email", isError: true))
+            return
+        }
+        let targetLabel = to.first ?? "Recipient"
+        let mcp = self.m365MCP
+        showKeyHUD("⌘↵", "Sending in 5s")
+        if let action = try? await outboxEngine.enqueue(
+            threadId: "compose-mail-\(UUID().uuidString)",
+            source: .outlook,
+            targetLabel: targetLabel,
+            body: body,
+            originalDraft: nil,
+            performDelivery: { _ in
+                await mcp.sendNewOutlookMail(to: to, cc: cc, subject: subject, body: body)
+            },
+            onResult: { [weak self] _, result in
+                await MainActor.run {
+                    self?.showToast(ToastPayload(message: result.delivered ? result.message : "Not sent: \(result.message)", isError: !result.delivered))
+                    if result.delivered {
+                        Task { await self?.syncM365(silent: true) }
+                    }
+                }
+            }
+        ) {
+            showToast(ToastPayload(message: "Sending email to \(targetLabel) in 5s…", isPendingOutbox: true, undoActionId: action.id))
+        }
+    }
+
+    public func sendComposedTeamsMessage(threadId: String, text: String) async {
+        guard allWorkRows.contains(where: { $0.id == threadId }) else { return }
+        await openThread(id: threadId)
+        draftText = text
+        await sendHumanReply()
+    }
+
+    // MARK: - Teams Channels Subscription
+
+    public func loadAvailableTeamsChannels(forceRefresh: Bool = false) async {
+        guard await m365MCP.isSignedIn() else { return }
+        isLoadingChannels = true
+        let fetched = (try? await m365MCP.fetchAvailableTeamsChannels(forceRefresh: forceRefresh)) ?? []
+        let subIds = await m365MCP.subscribedChannelIds()
+        isLoadingChannels = false
+        availableTeamsChannels = fetched
+        subscribedChannelIds = subIds
+    }
+
+    public func toggleTeamsChannelSubscription(_ channel: TeamsChannelDescriptor) async {
+        let currentlySub = subscribedChannelIds.contains(channel.id)
+        await m365MCP.setChannelSubscribed(channel, subscribed: !currentlySub)
+        subscribedChannelIds = await m365MCP.subscribedChannelIds()
+        showToast(ToastPayload(message: currentlySub ? "Unsubscribed from #\(channel.displayName)" : "Subscribed to #\(channel.displayName) · syncing…"))
+        await syncM365(silent: true)
+    }
+
+    public func toggleInlineFilter() {
+        inlineFilterActive.toggle()
+        if !inlineFilterActive {
+            inlineFilterQuery = ""
+            unreadOnlyFilter = false
+            applyLocalFilter()
+        }
     }
 
     public func applyQuickLabel(row: InboxRowSummary, folderId: String?, rememberRule: Bool) async {
@@ -668,6 +1116,12 @@ public final class WorkspaceController {
     // MARK: - Local-First Reload (<2ms SQLite read, diff-gated to prevent SwiftUI stutter)
 
     public func reloadAll() async {
+        // Wake any due time-based Snoozed items automatically
+        if let woken = try? await database.wakeDueSnoozedThreads(), !woken.isEmpty {
+            for wid in woken { invalidateDetailCache(id: wid) }
+            showToast(ToastPayload(message: woken.count == 1 ? "1 snoozed thread returned to Needs reply" : "\(woken.count) snoozed threads returned to Needs reply"))
+        }
+
         let includePersonal = await connectorRegistry.hasAnyPersonalConnectorEnabled()
         if hasPersonalConnector != includePersonal { hasPersonalConnector = includePersonal }
 
@@ -701,11 +1155,30 @@ public final class WorkspaceController {
         if fetchedFolderRules != folderRules { folderRules = fetchedFolderRules }
 
         applyLocalFilter()
+        NotificationBridge.shared.updateDockBadge(count: needsYouCount, enabled: dockBadgeEnabled)
+
+        if didSeedNotificationBaseline && !inMemoryMode {
+            notifyNewHighSignalRows(fetchedAll)
+        }
 
         let rules = (try? await database.fetchTriageRules()) ?? []
         if rules != triageRules { triageRules = rules }
-        let diffs = (try? await database.fetchStyleDiffs()) ?? []
-        if diffs != styleDiffs { styleDiffs = diffs }
+    }
+
+    private func notifyNewHighSignalRows(_ rows: [InboxRowSummary]) {
+        for row in rows {
+            let stamp = row.updatedAt.timeIntervalSince1970
+            let prev = knownNotifiedRowStamps[row.id]
+            knownNotifiedRowStamps[row.id] = max(prev ?? 0, stamp)
+            guard let prev else { continue }
+            guard stamp > prev + 1.0 else { continue }
+
+            let isHighSignal = (row.bucket == .needsYou && row.replyState == .needsYourReply && row.isUnread)
+                || (row.source == .orca && row.agentState == .blocked)
+            if isHighSignal {
+                NotificationBridge.shared.postHighSignalAlert(for: row, enabled: notificationsEnabled)
+            }
+        }
     }
 
     public func applyLocalFilter() {
@@ -722,16 +1195,29 @@ public final class WorkspaceController {
             pool = inboxRowsPool.filter { $0.bucket == activeBucket }
         }
 
+        let q = inlineFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = pool.filter { row in
             if destination == .inbox, let source = activeSourceFilter, row.source != source { return false }
             if let scope = activeScopeFilter, row.scope != scope { return false }
+            if unreadOnlyFilter && !row.isUnread { return false }
+            if !q.isEmpty {
+                let hay = "\(row.senderName) \(row.channelOrWorkspace ?? "") \(row.projectName ?? "") \(row.title) \(row.preview)".lowercased()
+                if !hay.contains(q) { return false }
+            }
             return true
         }
         if filtered != rows {
             rows = filtered
         }
-        if selectedRowIndex >= filtered.count {
-            selectedRowIndex = max(0, filtered.count - 1)
+        let ordered = visibleOrderedRows
+        if let cur = selectedThreadId, let idx = ordered.firstIndex(where: { $0.id == cur }) {
+            selectedRowIndex = idx
+        } else if let first = ordered.first {
+            selectedRowIndex = 0
+            selectedThreadId = first.id
+        } else {
+            selectedRowIndex = 0
+            selectedThreadId = nil
         }
     }
 
@@ -754,8 +1240,11 @@ public final class WorkspaceController {
         }
         activeTerminalPollTask?.cancel()
         openThreadId = id
+        selectedThreadId = id
         composerExpanded = false
         outlookReplyAll = false
+        activeThreadAttachments = []
+        isHydratingThread = false
         agentReplyText = ""
         draftText = ""
 
@@ -765,12 +1254,13 @@ public final class WorkspaceController {
             restoreDraft(for: cached)
         }
 
+        let wasUnread = allWorkRows.first(where: { $0.id == id })?.isUnread ?? false
         try? await database.markRead(threadId: id)
         guard let detail = try? await database.fetchThreadDetail(id: id) else { return }
 
         cacheDetail(detail)
         activeThread = detail
-        if let idx = rows.firstIndex(where: { $0.id == id }) {
+        if let idx = visibleOrderedRows.firstIndex(where: { $0.id == id }) {
             selectedRowIndex = idx
         }
         restoreDraft(for: detail)
@@ -797,21 +1287,52 @@ public final class WorkspaceController {
             }
         }
 
-        // 3. Lazy background hydration of full Outlook body or latest Teams messages (never blocks UI!)
+        // 3. Lazy background hydration of full Outlook body/To/CC/Attachments, two-way read sync, or latest Teams chat/channel messages
         if detail.summary.source == .outlook, let msgId = detail.summary.externalId, await m365MCP.isSignedIn() {
+            isHydratingThread = true
             Task { [weak self] in
-                guard let self, let fullBody = try? await self.m365MCP.fetchFullMailBody(messageId: msgId), !fullBody.isEmpty else { return }
-                if let firstMsgId = detail.messages.first?.id {
-                    try? await self.database.updateMessageBody(messageId: firstMsgId, body: fullBody)
+                guard let self else { return }
+                if wasUnread {
+                    await self.m365MCP.markOutlookMailRead(messageId: msgId, isRead: true)
                 }
-                if let refreshed = try? await self.database.fetchThreadDetail(id: id) {
-                    self.cacheDetail(refreshed)
-                    if self.openThreadId == id { self.activeThread = refreshed }
+                let payload = try? await self.m365MCP.fetchFullMailDetail(messageId: msgId)
+                if let payload {
+                    if let fullBody = payload.body, !fullBody.isEmpty, let firstMsgId = detail.messages.first?.id {
+                        try? await self.database.updateMessageBody(messageId: firstMsgId, body: fullBody)
+                    }
+                    try? await self.database.updateMailMetadata(
+                        threadId: id,
+                        toSummary: payload.toSummary,
+                        ccSummary: payload.ccSummary,
+                        hasAttachments: !payload.attachments.isEmpty
+                    )
+                    if let refreshed = try? await self.database.fetchThreadDetail(id: id) {
+                        self.cacheDetail(refreshed)
+                        if self.openThreadId == id {
+                            self.activeThread = refreshed
+                            self.activeThreadAttachments = payload.attachments
+                        }
+                    }
+                }
+                if self.openThreadId == id {
+                    self.isHydratingThread = false
                 }
             }
-        } else if detail.summary.source == .teams, let chatId = detail.summary.externalId, await m365MCP.isSignedIn() {
+        } else if detail.summary.source == .teams, let extId = detail.summary.externalId, await m365MCP.isSignedIn() {
             Task { [weak self] in
-                guard let self, let freshMsgs = try? await self.m365MCP.fetchLatestTeamsMessages(chatId: chatId, threadId: id), !freshMsgs.isEmpty else { return }
+                guard let self else { return }
+                let freshMsgs: [MessageItem]?
+                if detail.summary.recipientType == "channel" {
+                    let parts = extId.split(separator: "|").map(String.init)
+                    if parts.count >= 2 {
+                        freshMsgs = try? await self.m365MCP.fetchLatestChannelMessages(teamId: parts[0], channelId: parts[1], threadId: id)
+                    } else {
+                        freshMsgs = nil
+                    }
+                } else {
+                    freshMsgs = try? await self.m365MCP.fetchLatestTeamsMessages(chatId: extId, threadId: id)
+                }
+                guard let freshMsgs, !freshMsgs.isEmpty else { return }
                 try? await self.database.replaceMessages(threadId: id, messages: freshMsgs)
                 if let refreshed = try? await self.database.fetchThreadDetail(id: id) {
                     self.cacheDetail(refreshed)
@@ -891,16 +1412,19 @@ public final class WorkspaceController {
     }
 
     public func stepThread(delta: Int) async {
-        // Support crisp J/K / ↑↓ stepping in Agents view as well as Inbox
+        // Support crisp J/K / ↑↓ stepping in Agents view as well as Inbox / Teams / Outlook
         if destination == .agents {
             await stepOrcaSession(delta: delta)
             return
         }
-        guard !rows.isEmpty else { return }
-        let next = max(0, min(rows.count - 1, selectedRowIndex + delta))
+        let ordered = visibleOrderedRows
+        guard !ordered.isEmpty else { return }
+        let currentIdx = selectedThreadId.flatMap { id in ordered.firstIndex(where: { $0.id == id }) } ?? selectedRowIndex
+        let next = max(0, min(ordered.count - 1, currentIdx + delta))
         selectedRowIndex = next
+        selectedThreadId = ordered[next].id
         if openThreadId != nil || isSplitChannelDestination {
-            await openThread(id: rows[next].id)
+            await openThread(id: ordered[next].id)
         }
     }
 
@@ -928,61 +1452,62 @@ public final class WorkspaceController {
         }
     }
 
-    // MARK: - Triage Actions (Done E, Later L, Promote, Undo Z)
+    // MARK: - Triage Actions (Done E, Mute L, Snooze H, Promote, Persistent Undo Z)
+
+    private func advanceAfterClosingCurrentThread() async {
+        let ordered = visibleOrderedRows
+        if destination == .inbox || isSplitChannelDestination {
+            if let nextRow = ordered[safe: selectedRowIndex] ?? ordered.first {
+                selectedThreadId = nextRow.id
+                await openThread(id: nextRow.id)
+            } else {
+                selectedThreadId = nil
+                closeThread()
+            }
+        }
+    }
 
     public func markDone(threadId: String? = nil) async {
-        guard let id = threadId ?? openThreadId ?? rows[safe: selectedRowIndex]?.id,
+        guard let id = resolveTargetThreadId(explicit: threadId),
               let current = allWorkRows.first(where: { $0.id == id }) else { return }
 
         let previousBucket = current.bucket
+        pushUndo(.bucket(threadId: id, previousBucket: previousBucket, hadSnoozeUntil: current.snoozeUntil))
         try? await database.updateBucket(threadId: id, bucket: .closed, hiddenReason: nil)
         invalidateDetailCache(id: id)
+        clearedTodayCount += 1
         showKeyHUD("E", "Done")
         showToast(ToastPayload(message: "Marked done", undoBucketRestore: (id, previousBucket)))
 
         let wasOpen = openThreadId == id
         await reloadAll()
         if wasOpen {
-            if (destination == .inbox || isSplitChannelDestination), let nextRow = rows[safe: selectedRowIndex] {
-                await openThread(id: nextRow.id)
-            } else if destination == .inbox || isSplitChannelDestination {
-                closeThread()
-            }
+            await advanceAfterClosingCurrentThread()
         }
     }
 
     public func snoozeLater(threadId: String? = nil) async {
-        guard let id = threadId ?? openThreadId ?? rows[safe: selectedRowIndex]?.id,
+        guard let id = resolveTargetThreadId(explicit: threadId),
               let current = allWorkRows.first(where: { $0.id == id }) else { return }
 
         let previousBucket = current.bucket
-        try? await database.updateBucket(threadId: id, bucket: .hidden, hiddenReason: "Snoozed")
+        pushUndo(.bucket(threadId: id, previousBucket: previousBucket, hadSnoozeUntil: current.snoozeUntil))
+        try? await database.updateBucket(threadId: id, bucket: .hidden, hiddenReason: "Muted by you")
         invalidateDetailCache(id: id)
-        showKeyHUD("L", "Muted / Later")
+        clearedTodayCount += 1
+        showKeyHUD("L", "Muted")
         showToast(ToastPayload(message: "Moved to Muted", undoBucketRestore: (id, previousBucket)))
 
         let wasOpen = openThreadId == id
         await reloadAll()
         if wasOpen {
-            if isSplitChannelDestination, let nextRow = rows[safe: selectedRowIndex] {
-                await openThread(id: nextRow.id)
-            } else if destination == .inbox || isSplitChannelDestination {
-                closeThread()
-            }
+            await advanceAfterClosingCurrentThread()
         }
     }
 
     public func promoteToNeedsYou(threadId: String) async {
         try? await database.updateBucket(threadId: threadId, bucket: .needsYou, hiddenReason: nil, markRead: false)
         invalidateDetailCache(id: threadId)
-        if let row = allWorkRows.first(where: { $0.id == threadId }) {
-            let rule = TriageRule(
-                note: "Messages from \(row.senderName) need reply.",
-                matchKeyword: row.senderName.lowercased(),
-                targetBucket: .needsYou
-            )
-            try? await database.saveTriageRule(rule)
-        }
         showToast(ToastPayload(message: "Moved to Needs reply"))
         await reloadAll()
     }
@@ -1015,7 +1540,7 @@ public final class WorkspaceController {
         draftText = ""
         outlookReplyAll = false
         unsentDrafts.removeValue(forKey: thread.id)
-        isSendingReply = true
+        sendingThreadIds.insert(thread.id)
         showKeyHUD("⌘↵", "Sending in 5s")
 
         if let action = try? await outboxEngine.enqueue(
@@ -1027,6 +1552,19 @@ public final class WorkspaceController {
             performDelivery: { _ in
                 switch threadSummary.source {
                 case .teams:
+                    if threadSummary.recipientType == "channel" {
+                        let parts = (threadSummary.recipientTarget ?? threadSummary.externalId ?? "").split(separator: "|").map(String.init)
+                        let teamId = parts[safe: 0] ?? ""
+                        let channelId = parts[safe: 1] ?? ""
+                        let replyMsgId = parts[safe: 2]
+                        return await mcp.sendTeamsChannelMessage(
+                            teamId: teamId,
+                            channelId: channelId,
+                            replyToMessageId: replyMsgId,
+                            channelLabel: targetLabel,
+                            text: trimmed
+                        )
+                    }
                     return await mcp.sendTeamsMessage(
                         chatId: threadSummary.externalId ?? "",
                         recipientType: threadSummary.recipientType ?? "chat",
@@ -1046,7 +1584,7 @@ public final class WorkspaceController {
             onResult: { [weak self] _, result in
                 await MainActor.run {
                     guard let self else { return }
-                    self.isSendingReply = false
+                    self.sendingThreadIds.remove(threadSummary.id)
                     if result.delivered {
                         Task {
                             let sentMsg = MessageItem(
@@ -1071,6 +1609,7 @@ public final class WorkspaceController {
                                     self.activeThread = refreshed
                                 }
                             }
+                            self.clearedTodayCount += 1
                             await self.reloadAll()
                             self.showToast(ToastPayload(message: result.message))
                         }
@@ -1085,6 +1624,7 @@ public final class WorkspaceController {
         ) {
             showToast(ToastPayload(
                 message: "Sending to \(targetLabel) in 5s…",
+                isPendingOutbox: true,
                 undoActionId: action.id
             ))
         }
@@ -1100,14 +1640,14 @@ public final class WorkspaceController {
         unifiedComposerText = ""
         unsentDrafts.removeValue(forKey: threadId)
         composerExpanded = false
-        isSendingReply = true
+        sendingThreadIds.insert(threadId)
 
         let result = await orcaBridge.sendReply(
             terminalHandle: detail.summary.orcaTerminalId,
             sessionName: sessionLabel,
             text: trimmed
         )
-        isSendingReply = false
+        sendingThreadIds.remove(threadId)
 
         if result.delivered {
             let userMsg = MessageItem(
@@ -1173,31 +1713,53 @@ public final class WorkspaceController {
     }
 
     public func undoLastAction() async {
-        guard let toast = activeToast else { return }
-        showKeyHUD("Z", "Undo")
-
-        if let actionId = toast.undoActionId {
+        // 1. Prioritize cancelling an in-flight 5-second Outbox send!
+        if let actionId = activeToast?.undoActionId {
+            showKeyHUD("Z", "Undo")
             let cancelled = await outboxEngine.cancel(actionId: actionId)
-            isSendingReply = false
+            sendingThreadIds.removeAll()
             showToast(ToastPayload(message: cancelled ? "Cancelled before sending" : "Already dispatched"))
             return
         }
 
-        if let restore = toast.undoBucketRestore {
-            try? await database.updateBucket(threadId: restore.threadId, bucket: restore.previousBucket, hiddenReason: nil, markRead: false)
-            invalidateDetailCache(id: restore.threadId)
-            activeToast = nil
+        // 2. Otherwise pop from persistent 20-item Undo Stack (works even after toast fades!)
+        guard let entry = undoStack.popLast() else { return }
+        showKeyHUD("Z", "Undo")
+
+        switch entry {
+        case .bucket(let threadId, let previousBucket, let hadSnoozeUntil):
+            if let hadSnoozeUntil, hadSnoozeUntil > Date() {
+                try? await database.snoozeThread(threadId: threadId, until: hadSnoozeUntil)
+            } else {
+                try? await database.clearSnooze(threadId: threadId, restoreBucket: previousBucket)
+            }
+            invalidateDetailCache(id: threadId)
+            clearedTodayCount = max(0, clearedTodayCount - 1)
             await reloadAll()
-            showToast(ToastPayload(message: "Restored to \(restore.previousBucket.label)"))
+            showToast(ToastPayload(message: "Restored to \(previousBucket.label)"))
+        case .star(let threadId, let previousStarred):
+            try? await database.setStarred(threadId: threadId, isStarred: previousStarred)
+            invalidateDetailCache(id: threadId)
+            await reloadAll()
+            showToast(ToastPayload(message: previousStarred ? "Restored star" : "Removed star"))
+        case .folder(let threadId, let previousFolderId):
+            try? await database.assignFolder(threadId: threadId, folderId: previousFolderId)
+            invalidateDetailCache(id: threadId)
+            await reloadAll()
+            showToast(ToastPayload(message: "Restored label"))
+        case .unread(let threadId, let previousUnread):
+            try? await database.setUnread(threadId: threadId, isUnread: previousUnread)
+            invalidateDetailCache(id: threadId)
+            await reloadAll()
+            showToast(ToastPayload(message: previousUnread ? "Restored unread" : "Restored read"))
         }
     }
 
     // MARK: - REAL Live Orca Discovery (`orca repo list`, `worktree ps`, `terminal list`)
 
     public func toggleOrcaViewMode() {
-        withAnimation(DreamMotion.snappy) {
-            orcaViewMode = (orcaViewMode == .agentChats) ? .unifiedFlow : .agentChats
-        }
+        // 0ms instant toggle for high-frequency keyboard shortcut (Emil Kowalski / Raycast rule)
+        orcaViewMode = (orcaViewMode == .agentChats) ? .unifiedFlow : .agentChats
         showKeyHUD("⌘⇧O", orcaViewMode.label)
     }
 
@@ -1470,11 +2032,13 @@ public final class WorkspaceController {
 
             let now = Date()
             lastSyncedAt = now
+            subscribedChannelIds = await m365MCP.subscribedChannelIds()
+            upcomingEvents = await m365MCP.fetchTodayEvents()
             await connectorRegistry.updateHealth(ConnectorHealth(
                 source: .teams,
                 enabled: true,
                 state: .live,
-                subtitle: "\(result.profile.email) · \(teamsProcessed.count) recent chats",
+                subtitle: "\(result.profile.email) · \(teamsProcessed.count) chats & channels",
                 lastSyncedAt: now,
                 itemCount: teamsProcessed.count
             ))
@@ -1590,12 +2154,12 @@ public final class WorkspaceController {
         await reloadAll()
     }
 
-    // MARK: - Command Palette (⌘K)
+    // MARK: - Command Palette (⌘K — 0ms Instant Open/Close per Emil Kowalski / Raycast Rule)
 
     public func togglePalette() {
-        withAnimation(DreamMotion.palette) {
-            isPaletteOpen.toggle()
-        }
+        let opening = !isPaletteOpen
+        if opening { dismissAllOverlays() }
+        isPaletteOpen = opening
         if isPaletteOpen {
             paletteQuery = ""
             paletteSelectionIndex = 0
@@ -1604,15 +2168,25 @@ public final class WorkspaceController {
     }
 
     public func closePalette() {
-        withAnimation(DreamMotion.palette) {
-            isPaletteOpen = false
-        }
+        paletteSearchTask?.cancel()
+        isPaletteOpen = false
     }
 
     public func updatePaletteSearch() async {
-        let hits = (try? await database.searchFTS(query: paletteQuery, includePersonal: hasPersonalConnector, limit: 8)) ?? []
-        paletteResults = hits
-        paletteSelectionIndex = 0
+        paletteSearchTask?.cancel()
+        let query = paletteQuery
+        let includePersonal = hasPersonalConnector
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let hits = (try? await self.database.searchFTS(query: query, includePersonal: includePersonal, limit: 20)) ?? []
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self.paletteResults = hits
+                self.paletteSelectionIndex = 0
+            }
+        }
+        paletteSearchTask = task
+        await task.value
     }
 
     // MARK: - Triage Rules & Theme
@@ -1621,9 +2195,24 @@ public final class WorkspaceController {
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanNote.isEmpty, !cleanKeyword.isEmpty else { return }
-        try? await database.saveTriageRule(TriageRule(note: cleanNote, matchKeyword: cleanKeyword, targetBucket: bucket))
+        let rule = TriageRule(note: cleanNote, matchKeyword: cleanKeyword, targetBucket: bucket)
+        try? await database.saveTriageRule(rule)
+        // Retroactively apply new rule to matching existing threads immediately!
+        for row in allWorkRows {
+            let eval = TriageEngine.evaluateBucket(
+                title: row.title,
+                sender: row.senderName,
+                preview: row.preview,
+                defaultBucket: row.bucket,
+                rules: [rule]
+            )
+            if eval.matchedRule != nil && eval.bucket != row.bucket {
+                try? await database.updateBucket(threadId: row.id, bucket: eval.bucket, hiddenReason: eval.bucket == .hidden ? cleanNote : nil, markRead: false)
+                invalidateDetailCache(id: row.id)
+            }
+        }
         await reloadAll()
-        showToast(ToastPayload(message: "Saved triage rule"))
+        showToast(ToastPayload(message: "Saved & applied triage rule"))
     }
 
     public func deleteTriageRule(id: String) async {
@@ -1632,9 +2221,8 @@ public final class WorkspaceController {
     }
 
     public func toggleTheme() {
-        withAnimation(DreamMotion.micro) {
-            themeMode = (themeMode == .light) ? .dark : .light
-        }
+        // 0ms crisp atomic swap matching NSWindow.appearance (eliminates light/dark split flash!)
+        themeMode = (themeMode == .light) ? .dark : .light
         showKeyHUD("⌘⇧D", "\(themeMode.label) theme")
     }
 

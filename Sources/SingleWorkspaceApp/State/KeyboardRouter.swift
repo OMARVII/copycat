@@ -2,8 +2,10 @@ import AppKit
 import SingleWorkspaceCore
 import SwiftUI
 
-/// Native AppKit NSEvent monitor powering crisp keyboard-first triage across Inbox and Agents.
-/// Respects active text inputs so typing never triggers single-key triage shortcuts.
+/// Native AppKit NSEvent monitor powering crisp keyboard-first triage across Copycat.
+/// Strictly respects editable text inputs (without blocking triage when read-only message prose is selected),
+/// isolates `⌘↵` per active surface so hidden drafts can never accidentally dispatch,
+/// and blocks background triage keys while any modal overlay is open.
 @MainActor
 final class KeyboardRouter {
     private var monitor: Any?
@@ -26,55 +28,38 @@ final class KeyboardRouter {
         }
     }
 
+    /// Distinguishes editable text fields/editors from read-only selectable message text (`Text.textSelection(.enabled)`).
     private func isEditingText() -> Bool {
         guard let responder = NSApp.keyWindow?.firstResponder else { return false }
-        return responder is NSTextView || responder is NSTextField
+        if let textView = responder as? NSTextView {
+            return textView.isEditable
+        }
+        if let textField = responder as? NSTextField {
+            return textField.isEditable
+        }
+        return false
     }
 
     private func handle(event: NSEvent, controller: WorkspaceController) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
-        // Global Command shortcuts (work even inside text editors)
-        if flags == .command && chars == "k" {
-            controller.togglePalette()
-            return true
-        }
-        if flags == [.command, .shift] && chars == "o" {
-            controller.showOnboarding = false
-            controller.destination = .agents
-            controller.toggleOrcaViewMode()
-            return true
-        }
-        if flags == [.command, .shift] && chars == "d" {
-            controller.toggleTheme()
-            return true
-        }
-        if flags == .command && event.keyCode == 36 { // ⌘↵ Send
-            if controller.destination == .agents && controller.orcaViewMode == .unifiedFlow {
-                if let targetId = controller.unifiedReplyTargetId ?? controller.filteredOrcaSessions.first?.id,
-                   !controller.unifiedComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Task { await controller.sendAgentReply(threadId: targetId, text: controller.unifiedComposerText) }
-                    return true
-                }
-            }
-            if let thread = controller.activeThread {
-                if thread.summary.source == .orca {
-                    if !controller.agentReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Task { await controller.sendAgentReply(threadId: thread.id, text: controller.agentReplyText) }
-                        return true
-                    }
-                } else if !controller.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Task { await controller.sendHumanReply() }
-                    return true
-                }
-            }
-        }
-
-        // Escape closes overlays, quick label picker, cancels sign-in, onboarding, or exits thread
+        // 1. Escape always resolves topmost modal, editable text focus, inline filter, or open inbox thread
         if event.keyCode == 53 {
             if controller.isOAuthModalVisible {
                 controller.cancelSignInM365()
+                return true
+            }
+            if controller.isComposeOpen {
+                controller.closeCompose()
+                return true
+            }
+            if controller.handoffSourceThread != nil {
+                controller.closeAgentHandoff()
+                return true
+            }
+            if controller.snoozeTargetRow != nil {
+                controller.closeSnoozePicker()
                 return true
             }
             if controller.quickLabelTargetRow != nil {
@@ -98,9 +83,13 @@ final class KeyboardRouter {
                 controller.completeOnboarding()
                 return true
             }
-            if controller.composerExpanded {
+            if isEditingText() || controller.composerExpanded {
                 controller.composerExpanded = false
                 NSApp.keyWindow?.makeFirstResponder(nil)
+                return true
+            }
+            if controller.inlineFilterActive {
+                controller.toggleInlineFilter()
                 return true
             }
             if controller.destination == .inbox && controller.openThreadId != nil {
@@ -110,7 +99,78 @@ final class KeyboardRouter {
             return false
         }
 
-        // Arrow navigation inside open Command Palette
+        // 2. While OAuth modal is blocking, don't let global shortcuts stack other modals on top
+        if controller.isOAuthModalVisible {
+            return false
+        }
+
+        // 3. Global Command shortcuts
+        if flags == .command && chars == "k" {
+            controller.togglePalette()
+            return true
+        }
+        if flags == .command && chars == "n" {
+            controller.openCompose()
+            return true
+        }
+        if flags == .command && chars == "z" && !isEditingText() {
+            Task { await controller.undoLastAction() }
+            return true
+        }
+        if flags == [.command, .shift] && chars == "o" {
+            controller.dismissAllOverlays()
+            controller.showOnboarding = false
+            controller.destination = .agents
+            controller.toggleOrcaViewMode()
+            return true
+        }
+        if flags == [.command, .shift] && chars == "d" {
+            controller.toggleTheme()
+            return true
+        }
+        if flags == [.command, .shift] && chars == "a" {
+            if let thread = controller.activeThread, thread.summary.source != .orca {
+                controller.openAgentHandoff(for: thread)
+                return true
+            }
+        }
+
+        // 4. Strictly surface-scoped `⌘↵` Send (NEVER falls through to a hidden thread!)
+        if flags == .command && event.keyCode == 36 {
+            // Let modal sheets handle their own `.keyboardShortcut(.return, modifiers: .command)`
+            if controller.isComposeOpen || controller.handoffSourceThread != nil {
+                return false
+            }
+            if controller.hasAnyModalOpen {
+                return false
+            }
+            if controller.destination == .agents {
+                if controller.orcaViewMode == .unifiedFlow {
+                    if let targetId = controller.unifiedReplyTargetId ?? controller.filteredOrcaSessions.first?.id,
+                       !controller.unifiedComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Task { await controller.sendAgentReply(threadId: targetId, text: controller.unifiedComposerText) }
+                    }
+                    return true
+                }
+                if let thread = controller.activeThread, thread.summary.source == .orca,
+                   !controller.agentReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Task { await controller.sendAgentReply(threadId: thread.id, text: controller.agentReplyText) }
+                    return true
+                }
+                return false
+            }
+            if controller.destination == .inbox || controller.destination == .teams || controller.destination == .outlook {
+                if let thread = controller.activeThread,
+                   thread.summary.source != .orca,
+                   !controller.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Task { await controller.sendHumanReply() }
+                    return true
+                }
+            }
+            return false
+        }
+
+        // 5. Modal-specific keyboard handling
         if controller.isPaletteOpen {
             if event.keyCode == 125 {
                 controller.paletteSelectionIndex += 1
@@ -123,14 +183,68 @@ final class KeyboardRouter {
             return false
         }
 
-        // `?` toggles Keyboard Shortcuts overlay (Shift + `/`)
+        if controller.quickLabelTargetRow != nil {
+            if event.keyCode == 125 {
+                controller.quickLabelSelectedIndex += 1
+                return true
+            }
+            if event.keyCode == 126 {
+                controller.quickLabelSelectedIndex = max(0, controller.quickLabelSelectedIndex - 1)
+                return true
+            }
+            return false
+        }
+
+        if let snoozeRow = controller.snoozeTargetRow, flags.isEmpty {
+            switch chars {
+            case "1":
+                Task { await controller.snoozeThread(snoozeRow.id, preset: .laterToday) }
+                return true
+            case "2":
+                Task { await controller.snoozeThread(snoozeRow.id, preset: .tomorrowMorning) }
+                return true
+            case "3":
+                Task { await controller.snoozeThread(snoozeRow.id, preset: .nextWeek) }
+                return true
+            case "l":
+                controller.closeSnoozePicker()
+                Task { await controller.snoozeLater(threadId: snoozeRow.id) }
+                return true
+            default:
+                return false
+            }
+        }
+
+        // Block ALL plain-key triage shortcuts whenever any modal is open
+        if controller.hasAnyModalOpen {
+            return false
+        }
+
+        // `?` toggles Keyboard Shortcuts overlay
         if !isEditingText() && (event.characters == "?") {
-            controller.showShortcutsOverlay.toggle()
+            withAnimation(DreamMotion.modalEnter) {
+                controller.showShortcutsOverlay.toggle()
+            }
             return true
         }
 
-        // Do not intercept plain typing inside TextField / TextEditor
+        // Do not intercept plain typing inside editable TextField / TextEditor
         if isEditingText() || !flags.isEmpty {
+            return false
+        }
+
+        // Global non-editing shortcuts (work even on Connections/Settings)
+        if chars == "c" {
+            controller.openCompose()
+            return true
+        }
+        if chars == "z" {
+            Task { await controller.undoLastAction() }
+            return true
+        }
+
+        // Do not run list/thread triage on Connections or Settings
+        if controller.destination == .connections || controller.destination == .settings {
             return false
         }
 
@@ -148,18 +262,38 @@ final class KeyboardRouter {
         case "l":
             Task { await controller.snoozeLater() }
             return true
+        case "h":
+            controller.openSnoozePicker()
+            return true
+        case "u":
+            Task { await controller.toggleUnread() }
+            return true
         case "f":
             controller.openQuickLabelPicker()
             return true
         case "s":
             Task { await controller.toggleStar() }
             return true
-        case "z":
-            Task { await controller.undoLastAction() }
-            return true
+        case "a":
+            if let thread = controller.activeThread, thread.summary.source != .orca {
+                controller.openAgentHandoff(for: thread)
+                return true
+            }
+            return false
+        case "/":
+            if controller.destination == .inbox || controller.isSplitChannelDestination {
+                controller.toggleInlineFilter()
+                return true
+            }
+            return false
         case "r":
+            if controller.destination == .agents && controller.orcaViewMode == .unifiedFlow {
+                controller.focusReplyComposer()
+                controller.showKeyHUD("R", "Reply")
+                return true
+            }
             if controller.activeThread != nil {
-                controller.composerExpanded = true
+                controller.focusReplyComposer()
                 controller.showKeyHUD("R", "Reply")
                 return true
             }
@@ -178,12 +312,16 @@ final class KeyboardRouter {
             return true
         case 36:
             if controller.destination == .inbox && controller.openThreadId == nil,
-               let row = controller.rows[safe: controller.selectedRowIndex] {
-                Task { await controller.openThread(id: row.id) }
+               let row = controller.visibleOrderedRows[safe: controller.selectedRowIndex] {
+                if row.source == .orca {
+                    controller.jumpToThread(id: row.id)
+                } else {
+                    Task { await controller.openThread(id: row.id) }
+                }
                 return true
             }
             if controller.isSplitChannelDestination && controller.activeThread != nil {
-                controller.composerExpanded = true
+                controller.focusReplyComposer()
                 return true
             }
             return false

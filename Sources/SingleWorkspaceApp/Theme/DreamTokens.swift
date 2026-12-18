@@ -84,8 +84,8 @@ public struct DreamPalette: Sendable {
         rowHover: Color(red: 22 / 255, green: 23 / 255, blue: 27 / 255, opacity: 0.032),
         rowSelected: Color(red: 22 / 255, green: 23 / 255, blue: 27 / 255, opacity: 0.05),
         text: Color(hex: 0x12182A),
-        dim: Color(hex: 0x4A5266),
-        faint: Color(hex: 0x6E7590),
+        dim: Color(hex: 0x454D62),
+        faint: Color(hex: 0x616883),
         accent: Color(hex: 0xEE6018),
         accentSoft: Color(red: 238 / 255, green: 96 / 255, blue: 24 / 255, opacity: 0.10),
         accentText: Color(hex: 0xB8470F),
@@ -124,8 +124,8 @@ public struct DreamPalette: Sendable {
         rowHover: Color.white.opacity(0.04),
         rowSelected: Color.white.opacity(0.065),
         text: Color(hex: 0xEDEEF0),
-        dim: Color(hex: 0xB9BDC4),
-        faint: Color(hex: 0x8E939B),
+        dim: Color(hex: 0xC1C5CC),
+        faint: Color(hex: 0x969BA4),
         accent: Color(hex: 0xEE6018),
         accentSoft: Color(red: 238 / 255, green: 96 / 255, blue: 24 / 255, opacity: 0.15),
         accentText: Color(hex: 0xF49260),
@@ -164,14 +164,17 @@ public enum DreamFont {
 }
 
 public enum DreamMotion {
-    /// Crisp native macOS transition — zero syrupy lag
-    public static let smooth = Animation.timingCurve(0.2, 0.8, 0.2, 1.0, duration: 0.14)
-    /// Snappy reveal for segmented controls & toggles
-    public static let snappy = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.12)
-    /// Palette open/close
-    public static let palette = Animation.timingCurve(0.2, 0.8, 0.2, 1.0, duration: 0.12)
-    /// Micro hover / selection tint
-    public static let micro = Animation.easeOut(duration: 0.09)
+    /// Emil Kowalski strong exponential ease-out: cubic-bezier(0.23, 1, 0.32, 1)
+    public static let smooth = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.18)
+    /// Snappy reveal for interactive popovers, pills, and chevrons
+    public static let snappy = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.14)
+    /// Asymmetric modal entrance (180ms) & faster exit (120ms)
+    public static let modalEnter = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.18)
+    public static let modalExit = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.12)
+    /// Sonner-inspired toast entrance
+    public static let toastEnter = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.24)
+    /// Micro hover / tactile press release
+    public static let micro = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.12)
 }
 
 public extension Color {

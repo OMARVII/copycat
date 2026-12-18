@@ -115,6 +115,11 @@ public actor LocalDatabase {
             tool_activity TEXT,
             folder_id TEXT,
             is_starred INTEGER NOT NULL DEFAULT 0,
+            snooze_until REAL,
+            linked_thread_id TEXT,
+            has_attachments INTEGER NOT NULL DEFAULT 0,
+            to_recipients TEXT,
+            cc_recipients TEXT,
             updated_at REAL NOT NULL
         );
 
@@ -138,6 +143,7 @@ public actor LocalDatabase {
         CREATE INDEX IF NOT EXISTS idx_threads_bucket_updated ON threads(bucket, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_threads_source ON threads(source, bucket);
         CREATE INDEX IF NOT EXISTS idx_threads_scope ON threads(scope);
+        CREATE INDEX IF NOT EXISTS idx_folder_rules_match ON folder_rules(match_kind, match_value);
 
         CREATE TABLE IF NOT EXISTS messages (
             id TEXT PRIMARY KEY,
@@ -159,6 +165,7 @@ public actor LocalDatabase {
             completed_label TEXT NOT NULL,
             is_completed INTEGER NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_agent_steps_thread ON agent_steps(thread_id, step_index);
 
         CREATE TABLE IF NOT EXISTS draft_options (
             id TEXT PRIMARY KEY,
@@ -168,6 +175,7 @@ public actor LocalDatabase {
             is_recommended INTEGER NOT NULL,
             action_payload TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_draft_options_thread ON draft_options(thread_id);
 
         CREATE TABLE IF NOT EXISTS outbox_actions (
             id TEXT PRIMARY KEY,
@@ -212,7 +220,18 @@ public actor LocalDatabase {
         """
         try execRaw(db: db, sql: ddl)
 
-        // Idempotent column upgrades for existing v1 SQLite files on disk
+        // Inspect existing columns first so legacy v0.1–v0.3 SQLite files upgrade silently with zero errors
+        var existingColumns = Set<String>()
+        var pragmaStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(threads);", -1, &pragmaStmt, nil) == SQLITE_OK {
+            while sqlite3_step(pragmaStmt) == SQLITE_ROW {
+                if let ptr = sqlite3_column_text(pragmaStmt, 1) {
+                    existingColumns.insert(String(cString: ptr))
+                }
+            }
+            sqlite3_finalize(pragmaStmt)
+        }
+
         let addedColumns: [(String, String)] = [
             ("reply_state", "TEXT NOT NULL DEFAULT 'needs_your_reply'"),
             ("project_name", "TEXT"),
@@ -222,11 +241,19 @@ public actor LocalDatabase {
             ("web_url", "TEXT"),
             ("tool_activity", "TEXT"),
             ("folder_id", "TEXT"),
-            ("is_starred", "INTEGER NOT NULL DEFAULT 0")
+            ("is_starred", "INTEGER NOT NULL DEFAULT 0"),
+            ("snooze_until", "REAL"),
+            ("linked_thread_id", "TEXT"),
+            ("has_attachments", "INTEGER NOT NULL DEFAULT 0"),
+            ("to_recipients", "TEXT"),
+            ("cc_recipients", "TEXT")
         ]
-        for (col, def) in addedColumns {
-            try? execRaw(db: db, sql: "ALTER TABLE threads ADD COLUMN \(col) \(def);")
+        for (col, def) in addedColumns where !existingColumns.contains(col) {
+            try execRaw(db: db, sql: "ALTER TABLE threads ADD COLUMN \(col) \(def);")
         }
+        try execRaw(db: db, sql: "CREATE INDEX IF NOT EXISTS idx_threads_folder ON threads(folder_id);")
+        try execRaw(db: db, sql: "CREATE INDEX IF NOT EXISTS idx_threads_starred ON threads(is_starred) WHERE is_starred = 1;")
+        try execRaw(db: db, sql: "CREATE INDEX IF NOT EXISTS idx_threads_snooze ON threads(snooze_until) WHERE snooze_until IS NOT NULL;")
     }
 
     /// Removes any v1 placeholder/demo records from existing local SQLite databases so only live data remains.
@@ -291,16 +318,35 @@ public actor LocalDatabase {
             for detail in details {
                 incomingIds.insert(detail.id)
                 var effective = detail
+                var isUnchangedTimestamp = false
                 if preserveUserBucket, let prev = existingStates[detail.id] {
                     var s = detail.summary
-                    // Always preserve user's custom folder assignment and star flag across background syncs
+                    let sameOrOlder = detail.summary.updatedAt.timeIntervalSince1970 <= prev.updatedAt + 1.0
+                    isUnchangedTimestamp = sameOrOlder
+
+                    // Always preserve user's custom folder assignment, star flag, and human<->agent link across syncs
                     if s.folderId == nil { s.folderId = prev.folderId }
                     if !s.isStarred { s.isStarred = prev.isStarred }
+                    if s.linkedThreadId == nil { s.linkedThreadId = prev.linkedThreadId }
+                    if s.toRecipientsSummary == nil { s.toRecipientsSummary = prev.toRecipients }
+                    if s.ccRecipientsSummary == nil { s.ccRecipientsSummary = prev.ccRecipients }
+                    if !s.hasAttachments { s.hasAttachments = prev.hasAttachments }
 
-                    // Preserve explicit Done / Muted triage unless a strictly newer activity arrived
-                    if (prev.bucket == .closed || prev.bucket == .hidden) && detail.summary.updatedAt.timeIntervalSince1970 <= prev.updatedAt + 1.0 {
-                        s.bucket = prev.bucket
+                    // Preserve local read state when no strictly newer activity arrived (stops unread dots resurrecting!)
+                    if sameOrOlder {
+                        s.isUnread = prev.isUnread
                     }
+
+                    // Preserve explicit Done / Muted triage or active time-based Snooze unless strictly newer activity arrived
+                    if sameOrOlder {
+                        if let snooze = prev.snoozeUntil, snooze > Date().timeIntervalSince1970 {
+                            s.snoozeUntil = Date(timeIntervalSince1970: snooze)
+                            s.bucket = .inProgress
+                        } else if prev.bucket == .closed || prev.bucket == .hidden {
+                            s.bucket = prev.bucket
+                        }
+                    }
+
                     effective = ThreadDetail(
                         summary: s,
                         whereLabel: detail.whereLabel,
@@ -316,11 +362,13 @@ public actor LocalDatabase {
                         rawTerminalTail: detail.rawTerminalTail ?? prev.rawTail
                     )
                 }
-                try writeThreadRow(db: db, detail: effective)
+                try writeThreadRow(db: db, detail: effective, preserveHydratedMailBody: isUnchangedTimestamp && effective.summary.source == .outlook)
             }
 
             if let pruneSource {
-                let stale = fetchThreadIds(db: db, source: pruneSource).filter { !incomingIds.contains($0) }
+                // Non-destructive retention: NEVER prune starred, labeled, snoozed, or agent-linked threads!
+                let prunableIds = fetchPrunableThreadIds(db: db, source: pruneSource)
+                let stale = prunableIds.filter { !incomingIds.contains($0) }
                 for staleId in stale {
                     var delStmt: OpaquePointer?
                     defer { sqlite3_finalize(delStmt) }
@@ -341,16 +389,59 @@ public actor LocalDatabase {
         }
     }
 
-    private func writeThreadRow(db: OpaquePointer, detail: ThreadDetail) throws {
+    private func writeThreadRow(db: OpaquePointer, detail: ThreadDetail, preserveHydratedMailBody: Bool = false) throws {
         let s = detail.summary
+        // Use ON CONFLICT DO UPDATE (never INSERT OR REPLACE) so SQLite foreign_keys ON DELETE CASCADE
+        // does not wipe child messages/steps/options on every sync tick.
         let sql = """
-        INSERT OR REPLACE INTO threads (
+        INSERT INTO threads (
             id, source, scope, bucket, reply_state, priority, is_unread, sender_name, channel_or_workspace,
             project_name, title, preview, where_label, why_badge, hidden_reason, agent_harness, agent_state,
             status_callout, agent_ask_title, agent_ask_body, draft_recipient_label, drafted_reply,
             options_prompt, raw_terminal_tail, orca_workspace_id, orca_terminal_id, branch_name,
-            external_id, recipient_type, recipient_target, web_url, tool_activity, folder_id, is_starred, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
+            external_id, recipient_type, recipient_target, web_url, tool_activity, folder_id, is_starred,
+            snooze_until, linked_thread_id, has_attachments, to_recipients, cc_recipients, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+            source = excluded.source,
+            scope = excluded.scope,
+            bucket = excluded.bucket,
+            reply_state = excluded.reply_state,
+            priority = excluded.priority,
+            is_unread = excluded.is_unread,
+            sender_name = excluded.sender_name,
+            channel_or_workspace = excluded.channel_or_workspace,
+            project_name = excluded.project_name,
+            title = excluded.title,
+            preview = excluded.preview,
+            where_label = excluded.where_label,
+            why_badge = excluded.why_badge,
+            hidden_reason = excluded.hidden_reason,
+            agent_harness = excluded.agent_harness,
+            agent_state = excluded.agent_state,
+            status_callout = excluded.status_callout,
+            agent_ask_title = excluded.agent_ask_title,
+            agent_ask_body = excluded.agent_ask_body,
+            draft_recipient_label = excluded.draft_recipient_label,
+            drafted_reply = excluded.drafted_reply,
+            options_prompt = excluded.options_prompt,
+            raw_terminal_tail = excluded.raw_terminal_tail,
+            orca_workspace_id = excluded.orca_workspace_id,
+            orca_terminal_id = excluded.orca_terminal_id,
+            branch_name = excluded.branch_name,
+            external_id = excluded.external_id,
+            recipient_type = excluded.recipient_type,
+            recipient_target = excluded.recipient_target,
+            web_url = excluded.web_url,
+            tool_activity = excluded.tool_activity,
+            folder_id = excluded.folder_id,
+            is_starred = excluded.is_starred,
+            snooze_until = excluded.snooze_until,
+            linked_thread_id = excluded.linked_thread_id,
+            has_attachments = excluded.has_attachments,
+            to_recipients = excluded.to_recipients,
+            cc_recipients = excluded.cc_recipients,
+            updated_at = excluded.updated_at;
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -391,34 +482,52 @@ public actor LocalDatabase {
         bindOptionalText(stmt, 32, s.toolActivity)
         bindOptionalText(stmt, 33, s.folderId)
         sqlite3_bind_int(stmt, 34, s.isStarred ? 1 : 0)
-        sqlite3_bind_double(stmt, 35, s.updatedAt.timeIntervalSince1970)
+        if let snooze = s.snoozeUntil {
+            sqlite3_bind_double(stmt, 35, snooze.timeIntervalSince1970)
+        } else {
+            sqlite3_bind_null(stmt, 35)
+        }
+        bindOptionalText(stmt, 36, s.linkedThreadId)
+        sqlite3_bind_int(stmt, 37, s.hasAttachments ? 1 : 0)
+        bindOptionalText(stmt, 38, s.toRecipientsSummary)
+        bindOptionalText(stmt, 39, s.ccRecipientsSummary)
+        sqlite3_bind_double(stmt, 40, s.updatedAt.timeIntervalSince1970)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.executeFailed(String(cString: sqlite3_errmsg(db)))
         }
 
-        try deleteByThread(db: db, table: "messages", threadId: s.id)
-        for msg in detail.messages {
-            try insertMessage(db: db, msg: msg)
+        if !preserveHydratedMailBody {
+            try deleteByThread(db: db, table: "messages", threadId: s.id)
+            for msg in detail.messages {
+                try insertMessage(db: db, msg: msg)
+            }
         }
 
-        try deleteByThread(db: db, table: "agent_steps", threadId: s.id)
-        for step in detail.steps {
-            try insertStep(db: db, threadId: s.id, step: step)
+        if !detail.steps.isEmpty {
+            try deleteByThread(db: db, table: "agent_steps", threadId: s.id)
+            for step in detail.steps {
+                try insertStep(db: db, threadId: s.id, step: step)
+            }
         }
 
-        try deleteByThread(db: db, table: "draft_options", threadId: s.id)
-        for opt in detail.options {
-            try insertOption(db: db, threadId: s.id, option: opt)
+        if !detail.options.isEmpty {
+            try deleteByThread(db: db, table: "draft_options", threadId: s.id)
+            for opt in detail.options {
+                try insertOption(db: db, threadId: s.id, option: opt)
+            }
         }
 
-        try rebuildFTSRow(db: db, detail: detail)
+        if !preserveHydratedMailBody {
+            try rebuildFTSRow(db: db, detail: detail)
+        }
     }
 
     private static let summaryColumnsSQL = """
     id, source, scope, bucket, reply_state, priority, is_unread, sender_name, channel_or_workspace,
     project_name, title, preview, why_badge, hidden_reason, agent_harness, agent_state, updated_at,
     orca_workspace_id, orca_terminal_id, branch_name, external_id, recipient_type, recipient_target,
-    web_url, tool_activity, folder_id, is_starred
+    web_url, tool_activity, folder_id, is_starred, snooze_until, linked_thread_id, has_attachments,
+    to_recipients, cc_recipients
     """
 
     public func fetchSummaries(
@@ -478,14 +587,14 @@ public actor LocalDatabase {
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
 
         let summary = readSummary(stmt: stmt)
-        let whereLabel = colText(stmt, 27) ?? summary.source.displayName
-        let statusCallout = colText(stmt, 28)
-        let agentAskTitle = colText(stmt, 29)
-        let agentAskBody = colText(stmt, 30)
-        let draftRecipient = colText(stmt, 31)
-        let draftedReply = colText(stmt, 32)
-        let optionsPrompt = colText(stmt, 33)
-        let rawTail = colText(stmt, 34)
+        let whereLabel = colText(stmt, 32) ?? summary.source.displayName
+        let statusCallout = colText(stmt, 33)
+        let agentAskTitle = colText(stmt, 34)
+        let agentAskBody = colText(stmt, 35)
+        let draftRecipient = colText(stmt, 36)
+        let draftedReply = colText(stmt, 37)
+        let optionsPrompt = colText(stmt, 38)
+        let rawTail = colText(stmt, 39)
 
         let messages = try fetchMessages(db: db, threadId: id)
         let steps = try fetchSteps(db: db, threadId: id)
@@ -514,7 +623,17 @@ public actor LocalDatabase {
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
         guard !cleaned.isEmpty else {
-            return Array(try fetchSummaries(includePersonal: includePersonal).prefix(limit))
+            let scopeWhere = includePersonal ? "" : "WHERE scope = 'work'"
+            let sql = "SELECT \(Self.summaryColumnsSQL) FROM threads \(scopeWhere) ORDER BY updated_at DESC LIMIT ?;"
+            var limitStmt: OpaquePointer?
+            defer { sqlite3_finalize(limitStmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &limitStmt, nil) == SQLITE_OK, let limitStmt else { return [] }
+            sqlite3_bind_int(limitStmt, 1, Int32(limit))
+            var recent: [InboxRowSummary] = []
+            while sqlite3_step(limitStmt) == SQLITE_ROW {
+                recent.append(readSummary(stmt: limitStmt))
+            }
+            return recent
         }
         let matchExpr = cleaned.map { "\($0)*" }.joined(separator: " ")
         let scopeFilter = includePersonal ? "" : "AND t.scope = 'work'"
@@ -653,12 +772,105 @@ public actor LocalDatabase {
     }
 
     public func markRead(threadId: String) throws {
+        try setUnread(threadId: threadId, isUnread: false)
+    }
+
+    public func setUnread(threadId: String, isUnread: Bool) throws {
         guard let db else { return }
-        let sql = "UPDATE threads SET is_unread = 0 WHERE id = ?;"
+        let sql = "UPDATE threads SET is_unread = ? WHERE id = ?;"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
-        bindText(stmt, 1, threadId)
+        sqlite3_bind_int(stmt, 1, isUnread ? 1 : 0)
+        bindText(stmt, 2, threadId)
+        _ = sqlite3_step(stmt)
+    }
+
+    public func snoozeThread(threadId: String, until: Date) throws {
+        guard let db else { return }
+        let sql = "UPDATE threads SET bucket = 'in_progress', snooze_until = ?, is_unread = 0, hidden_reason = NULL WHERE id = ?;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        sqlite3_bind_double(stmt, 1, until.timeIntervalSince1970)
+        bindText(stmt, 2, threadId)
+        _ = sqlite3_step(stmt)
+    }
+
+    public func clearSnooze(threadId: String, restoreBucket: InboxBucket) throws {
+        guard let db else { return }
+        let sql = "UPDATE threads SET bucket = ?, snooze_until = NULL WHERE id = ?;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        bindText(stmt, 1, restoreBucket.rawValue)
+        bindText(stmt, 2, threadId)
+        _ = sqlite3_step(stmt)
+    }
+
+    /// Wakes any time-snoozed threads whose `snooze_until <= now`, surfacing them cleanly into `Needs reply` as unread.
+    public func wakeDueSnoozedThreads(now: Date = Date()) throws -> [String] {
+        guard let db else { return [] }
+        let ts = now.timeIntervalSince1970
+        var selectStmt: OpaquePointer?
+        defer { sqlite3_finalize(selectStmt) }
+        guard sqlite3_prepare_v2(db, "SELECT id FROM threads WHERE snooze_until IS NOT NULL AND snooze_until <= ?;", -1, &selectStmt, nil) == SQLITE_OK,
+              let selectStmt else { return [] }
+        sqlite3_bind_double(selectStmt, 1, ts)
+        var woken: [String] = []
+        while sqlite3_step(selectStmt) == SQLITE_ROW {
+            if let id = colText(selectStmt, 0) { woken.append(id) }
+        }
+        guard !woken.isEmpty else { return [] }
+
+        var updStmt: OpaquePointer?
+        defer { sqlite3_finalize(updStmt) }
+        let updSQL = "UPDATE threads SET bucket = 'needs_you', reply_state = 'needs_your_reply', is_unread = 1, snooze_until = NULL, why_badge = 'Snooze ended' WHERE snooze_until IS NOT NULL AND snooze_until <= ?;"
+        if sqlite3_prepare_v2(db, updSQL, -1, &updStmt, nil) == SQLITE_OK, let updStmt {
+            sqlite3_bind_double(updStmt, 1, ts)
+            _ = sqlite3_step(updStmt)
+        }
+        return woken
+    }
+
+    /// Links a human conversation (Teams / Outlook) bidirectionally with an Orca agent session.
+    public func linkThreads(humanThreadId: String, agentThreadId: String?) throws {
+        guard let db else { return }
+        try Self.execRaw(db: db, sql: "BEGIN IMMEDIATE;")
+        do {
+            var stmt1: OpaquePointer?
+            defer { sqlite3_finalize(stmt1) }
+            if sqlite3_prepare_v2(db, "UPDATE threads SET linked_thread_id = ? WHERE id = ?;", -1, &stmt1, nil) == SQLITE_OK, let stmt1 {
+                bindOptionalText(stmt1, 1, agentThreadId)
+                bindText(stmt1, 2, humanThreadId)
+                _ = sqlite3_step(stmt1)
+            }
+            if let agentThreadId {
+                var stmt2: OpaquePointer?
+                defer { sqlite3_finalize(stmt2) }
+                if sqlite3_prepare_v2(db, "UPDATE threads SET linked_thread_id = ? WHERE id = ?;", -1, &stmt2, nil) == SQLITE_OK, let stmt2 {
+                    bindText(stmt2, 1, humanThreadId)
+                    bindText(stmt2, 2, agentThreadId)
+                    _ = sqlite3_step(stmt2)
+                }
+            }
+            try Self.execRaw(db: db, sql: "COMMIT;")
+        } catch {
+            try? Self.execRaw(db: db, sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    public func updateMailMetadata(threadId: String, toSummary: String?, ccSummary: String?, hasAttachments: Bool) throws {
+        guard let db else { return }
+        let sql = "UPDATE threads SET to_recipients = COALESCE(?, to_recipients), cc_recipients = COALESCE(?, cc_recipients), has_attachments = CASE WHEN ? = 1 THEN 1 ELSE has_attachments END WHERE id = ?;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        bindOptionalText(stmt, 1, toSummary)
+        bindOptionalText(stmt, 2, ccSummary)
+        sqlite3_bind_int(stmt, 3, hasAttachments ? 1 : 0)
+        bindText(stmt, 4, threadId)
         _ = sqlite3_step(stmt)
     }
 
@@ -1019,28 +1231,69 @@ public actor LocalDatabase {
 
     // MARK: - Private Helpers
 
-    private func fetchExistingBuckets(db: OpaquePointer) -> [String: (bucket: InboxBucket, updatedAt: Double, rawTail: String?, folderId: String?, isStarred: Bool)] {
-        var map: [String: (InboxBucket, Double, String?, String?, Bool)] = [:]
+    private struct ExistingThreadMeta {
+        let bucket: InboxBucket
+        let updatedAt: Double
+        let isUnread: Bool
+        let rawTail: String?
+        let folderId: String?
+        let isStarred: Bool
+        let snoozeUntil: Double?
+        let linkedThreadId: String?
+        let hasAttachments: Bool
+        let toRecipients: String?
+        let ccRecipients: String?
+    }
+
+    private func fetchExistingBuckets(db: OpaquePointer) -> [String: ExistingThreadMeta] {
+        var map: [String: ExistingThreadMeta] = [:]
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, "SELECT id, bucket, updated_at, raw_terminal_tail, folder_id, is_starred FROM threads;", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+        let sql = """
+        SELECT id, bucket, updated_at, is_unread, raw_terminal_tail, folder_id, is_starred,
+               snooze_until, linked_thread_id, has_attachments, to_recipients, cc_recipients
+        FROM threads;
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             return map
         }
         while sqlite3_step(stmt) == SQLITE_ROW {
             if let id = colText(stmt, 0),
                let bucketRaw = colText(stmt, 1),
                let bucket = InboxBucket(rawValue: bucketRaw) {
-                map[id] = (bucket, sqlite3_column_double(stmt, 2), colText(stmt, 3), colText(stmt, 4), sqlite3_column_int(stmt, 5) == 1)
+                let snoozeVal: Double? = sqlite3_column_type(stmt, 7) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 7)
+                map[id] = ExistingThreadMeta(
+                    bucket: bucket,
+                    updatedAt: sqlite3_column_double(stmt, 2),
+                    isUnread: sqlite3_column_int(stmt, 3) == 1,
+                    rawTail: colText(stmt, 4),
+                    folderId: colText(stmt, 5),
+                    isStarred: sqlite3_column_int(stmt, 6) == 1,
+                    snoozeUntil: snoozeVal,
+                    linkedThreadId: colText(stmt, 8),
+                    hasAttachments: sqlite3_column_int(stmt, 9) == 1,
+                    toRecipients: colText(stmt, 10),
+                    ccRecipients: colText(stmt, 11)
+                )
             }
         }
         return map
     }
 
-    private func fetchThreadIds(db: OpaquePointer, source: SourceKind) -> [String] {
+    /// Returns thread IDs eligible for source-refresh pruning (strictly excluding starred, labeled, snoozed, and agent-linked items).
+    private func fetchPrunableThreadIds(db: OpaquePointer, source: SourceKind) -> [String] {
         var ids: [String] = []
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, "SELECT id FROM threads WHERE source = ?;", -1, &stmt, nil) == SQLITE_OK, let stmt else { return ids }
+        let sql = """
+        SELECT id FROM threads
+        WHERE source = ?
+          AND is_starred = 0
+          AND folder_id IS NULL
+          AND snooze_until IS NULL
+          AND linked_thread_id IS NULL;
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return ids }
         bindText(stmt, 1, source.rawValue)
         while sqlite3_step(stmt) == SQLITE_ROW {
             if let id = colText(stmt, 0) { ids.append(id) }
@@ -1216,7 +1469,12 @@ public actor LocalDatabase {
             webUrl: colText(stmt, 23),
             toolActivity: colText(stmt, 24),
             folderId: colText(stmt, 25),
-            isStarred: sqlite3_column_int(stmt, 26) == 1
+            isStarred: sqlite3_column_int(stmt, 26) == 1,
+            snoozeUntil: sqlite3_column_type(stmt, 27) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 27)),
+            linkedThreadId: colText(stmt, 28),
+            hasAttachments: sqlite3_column_int(stmt, 29) == 1,
+            toRecipientsSummary: colText(stmt, 30),
+            ccRecipientsSummary: colText(stmt, 31)
         )
     }
 

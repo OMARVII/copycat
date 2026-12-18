@@ -1,0 +1,82 @@
+import AppKit
+import Foundation
+import SingleWorkspaceCore
+import UserNotifications
+
+/// Zero-bloat native macOS high-signal notification + Dock badge bridge.
+/// Strictly activates ONLY inside a bundled `.app` (never crashes CLI/test/snapshot runners)
+/// and fires ONLY for genuine high-signal events (DMs, @mentions, human emails, blocked/waiting Orca agents).
+@MainActor
+final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotificationBridge()
+
+    private let isBundledApp: Bool = Bundle.main.bundleURL.pathExtension == "app"
+    private var configured = false
+    var onOpenThread: ((String) -> Void)?
+
+    private override init() {
+        super.init()
+    }
+
+    func configureIfBundled() {
+        guard isBundledApp, !configured else { return }
+        configured = true
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+    }
+
+    func updateDockBadge(count: Int, enabled: Bool) {
+        guard isBundledApp else { return }
+        NSApp.dockTile.badgeLabel = (enabled && count > 0) ? "\(count)" : nil
+    }
+
+    func postHighSignalAlert(for row: InboxRowSummary, enabled: Bool) {
+        guard isBundledApp, enabled else { return }
+        // Only notify when Copycat is not actively frontmost, or when an agent is blocked
+        let isFrontmost = NSApp.isActive && NSApp.windows.contains { $0.isVisible && $0.isKeyWindow }
+        if isFrontmost && row.agentState != .blocked { return }
+
+        let content = UNMutableNotificationContent()
+        if row.source == .orca {
+            content.title = "\(row.projectName ?? "Orca") · \(row.title)"
+            content.subtitle = row.agentState == .blocked ? "Agent needs approval" : "Agent awaiting your reply"
+        } else if let ch = row.channelOrWorkspace, !ch.isEmpty {
+            content.title = ch
+            content.subtitle = row.whyBadge == "Mentioned" ? "\(row.senderName) mentioned you" : row.senderName
+        } else {
+            content.title = row.senderName
+            content.subtitle = row.source == .outlook ? row.title : "Direct message on Teams"
+        }
+        content.body = row.preview.isEmpty ? row.title : row.preview
+        content.sound = .default
+        content.userInfo = ["threadId": row.id]
+
+        let req = UNNotificationRequest(identifier: "copycat-\(row.id)-\(Int(row.updatedAt.timeIntervalSince1970))", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let threadId = response.notification.request.content.userInfo["threadId"] as? String
+        completionHandler()
+        Task { @MainActor in
+            NSApp.activate(ignoringOtherApps: true)
+            NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+            if let threadId {
+                self.onOpenThread?(threadId)
+            }
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+}

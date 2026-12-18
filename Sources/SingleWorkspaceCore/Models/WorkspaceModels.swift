@@ -297,6 +297,11 @@ public struct InboxRowSummary: Identifiable, Equatable, Hashable, Sendable {
     public let toolActivity: String?
     public var folderId: String?
     public var isStarred: Bool
+    public var snoozeUntil: Date?
+    public var linkedThreadId: String?
+    public var hasAttachments: Bool
+    public var toRecipientsSummary: String?
+    public var ccRecipientsSummary: String?
 
     public init(
         id: String,
@@ -325,7 +330,12 @@ public struct InboxRowSummary: Identifiable, Equatable, Hashable, Sendable {
         webUrl: String? = nil,
         toolActivity: String? = nil,
         folderId: String? = nil,
-        isStarred: Bool = false
+        isStarred: Bool = false,
+        snoozeUntil: Date? = nil,
+        linkedThreadId: String? = nil,
+        hasAttachments: Bool = false,
+        toRecipientsSummary: String? = nil,
+        ccRecipientsSummary: String? = nil
     ) {
         self.id = id
         self.source = source
@@ -354,6 +364,151 @@ public struct InboxRowSummary: Identifiable, Equatable, Hashable, Sendable {
         self.toolActivity = toolActivity
         self.folderId = folderId
         self.isStarred = isStarred
+        self.snoozeUntil = snoozeUntil
+        self.linkedThreadId = linkedThreadId
+        self.hasAttachments = hasAttachments
+        self.toRecipientsSummary = toRecipientsSummary
+        self.ccRecipientsSummary = ccRecipientsSummary
+    }
+}
+
+/// Discovered Microsoft Teams Channel that users can subscribe to inside Copycat.
+public struct TeamsChannelDescriptor: Identifiable, Equatable, Hashable, Codable, Sendable {
+    public let id: String        // "\(teamId)|\(channelId)"
+    public let teamId: String
+    public let teamName: String
+    public let channelId: String
+    public let displayName: String
+    public let webUrl: String?
+
+    public init(teamId: String, teamName: String, channelId: String, displayName: String, webUrl: String? = nil) {
+        self.id = "\(teamId)|\(channelId)"
+        self.teamId = teamId
+        self.teamName = teamName
+        self.channelId = channelId
+        self.displayName = displayName
+        self.webUrl = webUrl
+    }
+}
+
+/// Lightweight upcoming calendar event powering Copycat's quiet "Up next" meeting strip.
+public struct CalendarEventSummary: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let subject: String
+    public let startAt: Date
+    public let endAt: Date
+    public let joinUrl: String?
+    public let location: String?
+    public let organizerName: String?
+
+    public init(
+        id: String,
+        subject: String,
+        startAt: Date,
+        endAt: Date,
+        joinUrl: String? = nil,
+        location: String? = nil,
+        organizerName: String? = nil
+    ) {
+        self.id = id
+        self.subject = subject
+        self.startAt = startAt
+        self.endAt = endAt
+        self.joinUrl = joinUrl
+        self.location = location
+        self.organizerName = organizerName
+    }
+}
+
+/// Lightweight Outlook mail attachment metadata (zero blob bytes in RAM).
+public struct MailAttachmentSummary: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let sizeBytes: Int
+    public let contentType: String
+
+    public init(id: String, name: String, sizeBytes: Int, contentType: String) {
+        self.id = id
+        self.name = name
+        self.sizeBytes = sizeBytes
+        self.contentType = contentType
+    }
+
+    public var formattedSize: String {
+        if sizeBytes >= 1_048_576 {
+            return String(format: "%.1f MB", Double(sizeBytes) / 1_048_576.0)
+        }
+        return "\(max(1, sizeBytes / 1024)) KB"
+    }
+}
+
+/// Lightweight colleague contact for Quick Compose recipient autocomplete.
+public struct ColleagueContact: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let email: String
+
+    public init(name: String, email: String) {
+        self.id = email.lowercased()
+        self.name = name
+        self.email = email
+    }
+}
+
+/// Time-based Snooze presets with deterministic wake-up timestamps.
+public enum SnoozePreset: String, CaseIterable, Identifiable, Sendable {
+    case laterToday
+    case tomorrowMorning
+    case nextWeek
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .laterToday: "Later today"
+        case .tomorrowMorning: "Tomorrow morning"
+        case .nextWeek: "Next Monday"
+        }
+    }
+
+    public var shortcutKey: String {
+        switch self {
+        case .laterToday: "1"
+        case .tomorrowMorning: "2"
+        case .nextWeek: "3"
+        }
+    }
+
+    public func wakeDate(from now: Date = Date(), calendar: Calendar = .current) -> Date {
+        switch self {
+        case .laterToday:
+            return now.addingTimeInterval(3 * 3600)
+        case .tomorrowMorning:
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86_400)
+            return calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) ?? tomorrow
+        case .nextWeek:
+            var comps = DateComponents()
+            comps.weekday = 2 // Monday
+            comps.hour = 9
+            comps.minute = 0
+            return calendar.nextDate(after: now, matching: comps, matchingPolicy: .nextTime)
+                ?? now.addingTimeInterval(7 * 86_400)
+        }
+    }
+
+    public static func shortWakeLabel(for date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        if date <= now { return "Waking…" }
+        if calendar.isDateInToday(date) {
+            let mins = Int(date.timeIntervalSince(now) / 60)
+            if mins < 60 { return "In \(max(1, mins))m" }
+            let hrs = Int(round(Double(mins) / 60.0))
+            return "In \(hrs)h"
+        }
+        if calendar.isDateInTomorrow(date) {
+            return "Tomorrow 9am"
+        }
+        let weekday = calendar.shortWeekdaySymbols[max(0, min(6, calendar.component(.weekday, from: date) - 1))]
+        return "\(weekday) 9am"
     }
 }
 
