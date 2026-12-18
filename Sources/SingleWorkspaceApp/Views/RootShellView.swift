@@ -659,7 +659,6 @@ struct RootShellView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(palette.line, lineWidth: 1)
         )
-        .shadow(color: palette.cardShadow.opacity(palette.isDark ? 0.28 : 0.12), radius: 10, x: 0, y: 2)
     }
 
     // MARK: - Bottom-Center Toast
