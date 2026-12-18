@@ -1,0 +1,1828 @@
+import CryptoKit
+import Foundation
+import Network
+
+public struct M365UserProfile: Codable, Equatable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let email: String
+
+    public init(id: String, displayName: String, email: String) {
+        self.id = id
+        self.displayName = displayName
+        self.email = email
+    }
+}
+
+public struct DiscoveredLocalMCPServer: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { url }
+    public let name: String
+    public let url: String
+    public let detectedFrom: String
+    public let isLikelyWorkspaceChat: Bool
+
+    public init(name: String, url: String, detectedFrom: String, isLikelyWorkspaceChat: Bool) {
+        self.name = name
+        self.url = url
+        self.detectedFrom = detectedFrom
+        self.isLikelyWorkspaceChat = isLikelyWorkspaceChat
+    }
+}
+
+/// Read-only local discovery of Streamable HTTP MCP servers already configured in the user's
+/// local AI tools (Claude Code, Cursor, Codex, Antigravity, Claude Desktop).
+/// Reads ONLY server names & validated HTTPS/localhost URLs — never touches auth tokens or secrets.
+public enum LocalMCPDiscovery {
+    private static let chatKeywords = [
+        "chat", "m365", "microsoft", "teams", "outlook", "office", "graph", "mail", "inbox", "workspace"
+    ]
+
+    public static func discoverAll() -> [DiscoveredLocalMCPServer] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let jsonSources: [(URL, String)] = [
+            (home.appendingPathComponent(".claude.json"), "Claude Code"),
+            (home.appendingPathComponent(".cursor/mcp.json"), "Cursor"),
+            (home.appendingPathComponent(".gemini/antigravity/mcp_config.json"), "Antigravity"),
+            (home.appendingPathComponent("Library/Application Support/Claude/claude_desktop_config.json"), "Claude Desktop")
+        ]
+
+        var found: [DiscoveredLocalMCPServer] = []
+        var seenURLs = Set<String>()
+
+        func appendUnique(_ servers: [DiscoveredLocalMCPServer]) {
+            for s in servers where !seenURLs.contains(s.url) {
+                seenURLs.insert(s.url)
+                found.append(s)
+            }
+        }
+
+        for (fileURL, label) in jsonSources {
+            if let data = try? Data(contentsOf: fileURL) {
+                appendUnique(parseJSONConfig(data: data, sourceLabel: label))
+            }
+        }
+
+        let codexTOML = home.appendingPathComponent(".codex/config.toml")
+        if let text = try? String(contentsOf: codexTOML, encoding: .utf8) {
+            appendUnique(parseCodexTOML(text: text, sourceLabel: "Codex"))
+        }
+
+        return found.sorted { lhs, rhs in
+            if lhs.isLikelyWorkspaceChat != rhs.isLikelyWorkspaceChat {
+                return lhs.isLikelyWorkspaceChat
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    public static func parseJSONConfig(data: Data, sourceLabel: String) -> [DiscoveredLocalMCPServer] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        let servers = (root["mcpServers"] as? [String: Any])
+            ?? (root["mcp_servers"] as? [String: Any])
+            ?? [:]
+
+        var results: [DiscoveredLocalMCPServer] = []
+        for (name, rawVal) in servers {
+            guard let cfg = rawVal as? [String: Any] else { continue }
+            let rawURL = (cfg["url"] as? String)
+                ?? (cfg["serverUrl"] as? String)
+                ?? (cfg["httpUrl"] as? String)
+            guard let rawURL, let valid = M365MCPClient.validateEndpointURL(rawURL) else { continue }
+            let normalized = valid.absoluteString
+            results.append(DiscoveredLocalMCPServer(
+                name: name,
+                url: normalized,
+                detectedFrom: sourceLabel,
+                isLikelyWorkspaceChat: isWorkspaceChatCandidate(name: name, url: normalized)
+            ))
+        }
+        return results
+    }
+
+    public static func parseCodexTOML(text: String, sourceLabel: String) -> [DiscoveredLocalMCPServer] {
+        var results: [DiscoveredLocalMCPServer] = []
+        var currentServer: String? = nil
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                let section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                if section.hasPrefix("mcp_servers.") {
+                    let rest = String(section.dropFirst("mcp_servers.".count))
+                    // Ignore nested tables like `[mcp_servers.foo.http_headers]`
+                    currentServer = rest.contains(".") ? nil : rest.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                } else {
+                    currentServer = nil
+                }
+                continue
+            }
+            guard let serverName = currentServer, line.hasPrefix("url") else { continue }
+            guard let eqIdx = line.firstIndex(of: "=") else { continue }
+            let rhs = String(line[line.index(after: eqIdx)...])
+                .trimmingCharacters(in: .whitespaces)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            if let valid = M365MCPClient.validateEndpointURL(rhs) {
+                let normalized = valid.absoluteString
+                results.append(DiscoveredLocalMCPServer(
+                    name: serverName,
+                    url: normalized,
+                    detectedFrom: sourceLabel,
+                    isLikelyWorkspaceChat: isWorkspaceChatCandidate(name: serverName, url: normalized)
+                ))
+            }
+        }
+        return results
+    }
+
+    private static func isWorkspaceChatCandidate(name: String, url: String) -> Bool {
+        let combined = "\(name) \(url)".lowercased()
+        return chatKeywords.contains { combined.contains($0) }
+    }
+}
+
+public struct M365AuthStatus: Equatable, Sendable {
+    public let configuredURL: String
+    public let serverName: String
+    public let detectedFrom: String?
+    public let signedIn: Bool
+    public let userName: String?
+    public let userEmail: String?
+    public let message: String
+
+    public init(
+        configuredURL: String = "",
+        serverName: String = "Teams & Outlook MCP",
+        detectedFrom: String? = nil,
+        signedIn: Bool,
+        userName: String? = nil,
+        userEmail: String? = nil,
+        message: String
+    ) {
+        self.configuredURL = configuredURL
+        self.serverName = serverName
+        self.detectedFrom = detectedFrom
+        self.signedIn = signedIn
+        self.userName = userName
+        self.userEmail = userEmail
+        self.message = message
+    }
+}
+
+public struct OAuthServerMetadata: Codable, Equatable, Sendable {
+    public let authorizationEndpoint: URL
+    public let tokenEndpoint: URL
+    public let registrationEndpoint: URL?
+    public let scope: String
+
+    public init(
+        authorizationEndpoint: URL,
+        tokenEndpoint: URL,
+        registrationEndpoint: URL?,
+        scope: String
+    ) {
+        self.authorizationEndpoint = authorizationEndpoint
+        self.tokenEndpoint = tokenEndpoint
+        self.registrationEndpoint = registrationEndpoint
+        self.scope = scope
+    }
+}
+
+private struct StoredOAuthTokens: Codable, Sendable {
+    let endpointURL: String
+    let clientId: String
+    let accessToken: String
+    let refreshToken: String?
+    let expiresAt: Date?
+    let tokenEndpointURL: String
+}
+
+public enum M365MCPError: Error, LocalizedError, Sendable {
+    case endpointNotConfigured
+    case invalidEndpointURL(String)
+    case notSignedIn
+    case oauthDiscoveryFailed(String)
+    case oauthRegistrationFailed(String)
+    case oauthCancelledOrTimedOut(String)
+    case tokenExchangeFailed(String)
+    case rpcFailed(String)
+    case serverToolError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .endpointNotConfigured: "Enter your Microsoft 365 MCP server URL in Connections first."
+        case .invalidEndpointURL(let u): "Invalid MCP server URL: \(u). Use https:// (or http://localhost for local dev)."
+        case .notSignedIn: "Sign in to your Microsoft 365 MCP server to sync or send Teams & Outlook messages."
+        case .oauthDiscoveryFailed(let m): "Could not discover OAuth 2.1 endpoints: \(m)"
+        case .oauthRegistrationFailed(let m): "OAuth client registration failed: \(m)"
+        case .oauthCancelledOrTimedOut(let m): "Sign-in did not complete: \(m)"
+        case .tokenExchangeFailed(let m): "OAuth token exchange failed: \(m)"
+        case .rpcFailed(let m): "MCP request failed: \(m)"
+        case .serverToolError(let m): m
+        }
+    }
+}
+
+/// Pure native Swift 6.3 OAuth 2.1 PKCE + Streamable HTTP MCP client for Microsoft Teams & Outlook.
+/// Works with ANY standards-compliant MCP server exposing Microsoft Graph tools (via RFC 9728 / RFC 8414 discovery
+/// and dynamic `tools/list` routing). Zero Node sidecars, zero idle sockets, Keychain-stored tokens.
+public actor M365MCPClient {
+    private static let tokenKeychainAccount = "m365.mcp.oauth.tokens"
+    private static let endpointDefaultsKey = "sw.m365.mcpEndpointURL"
+
+    private enum ToolStrategy: Sendable {
+        case dispatcher(toolName: String, area: String)
+        case direct(nameByOp: [String: String])
+    }
+
+    private let keychain: KeychainStore
+    private let session: URLSession
+    private var endpointURLString: String
+    private var endpointDisplayName: String
+    private var endpointDetectedFrom: String?
+    private var discoveredServers: [DiscoveredLocalMCPServer]
+    private var tokens: StoredOAuthTokens?
+    private var mcpSessionId: String?
+    private var toolStrategy: ToolStrategy?
+    private var initTask: Task<Void, Error>?
+    private var refreshTask: Task<Void, Error>?
+    private var rpcCounter: Int = 1
+    private var cachedProfile: M365UserProfile?
+
+    public init(
+        keychain: KeychainStore = KeychainStore(),
+        initialEndpointURL: String? = nil,
+        autoDiscoverLocalMCP: Bool = true
+    ) {
+        self.keychain = keychain
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 45
+        cfg.httpMaximumConnectionsPerHost = 6
+        self.session = URLSession(configuration: cfg)
+
+        let storedTokens = Self.loadTokens(from: keychain)
+        self.tokens = storedTokens
+
+        let discovered = autoDiscoverLocalMCP ? LocalMCPDiscovery.discoverAll() : []
+        self.discoveredServers = discovered
+
+        let envURL = ProcessInfo.processInfo.environment["SINGLE_WORKSPACE_MCP_URL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedURL = UserDefaults.standard.string(forKey: Self.endpointDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let resolvedURL: String
+        if let explicit = initialEndpointURL?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            resolvedURL = explicit
+        } else if let envURL, !envURL.isEmpty {
+            resolvedURL = envURL
+        } else if let savedURL, !savedURL.isEmpty {
+            resolvedURL = savedURL
+        } else if let tokenEndpoint = storedTokens?.endpointURL, !tokenEndpoint.isEmpty {
+            resolvedURL = tokenEndpoint
+        } else if let preferred = discovered.first(where: { $0.isLikelyWorkspaceChat }) {
+            resolvedURL = preferred.url
+        } else {
+            resolvedURL = ""
+        }
+
+        self.endpointURLString = resolvedURL
+        if let matched = discovered.first(where: { $0.url == resolvedURL }) {
+            self.endpointDisplayName = matched.name
+            self.endpointDetectedFrom = matched.detectedFrom
+        } else if let host = URL(string: resolvedURL)?.host, !host.isEmpty {
+            self.endpointDisplayName = host
+            self.endpointDetectedFrom = nil
+        } else {
+            self.endpointDisplayName = "Teams & Outlook MCP"
+            self.endpointDetectedFrom = nil
+        }
+    }
+
+    // MARK: - Configuration & Status
+
+    public func discoveredLocalServers() -> [DiscoveredLocalMCPServer] {
+        discoveredServers
+    }
+
+    public func configuredEndpointURL() -> String {
+        endpointURLString
+    }
+
+    public func setEndpointURL(_ rawURL: String, serverName: String? = nil) throws {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            endpointURLString = ""
+            endpointDisplayName = "Teams & Outlook MCP"
+            endpointDetectedFrom = nil
+            UserDefaults.standard.removeObject(forKey: Self.endpointDefaultsKey)
+            signOut()
+            return
+        }
+        guard let validated = Self.validateEndpointURL(trimmed) else {
+            throw M365MCPError.invalidEndpointURL(trimmed)
+        }
+        let normalized = validated.absoluteString
+        if let matched = discoveredServers.first(where: { $0.url == normalized }) {
+            endpointDisplayName = serverName ?? matched.name
+            endpointDetectedFrom = matched.detectedFrom
+        } else {
+            endpointDisplayName = serverName ?? (validated.host ?? normalized)
+            endpointDetectedFrom = nil
+        }
+        if normalized != endpointURLString {
+            endpointURLString = normalized
+            UserDefaults.standard.set(normalized, forKey: Self.endpointDefaultsKey)
+            mcpSessionId = nil
+            toolStrategy = nil
+            if tokens?.endpointURL != normalized {
+                tokens = nil
+                cachedProfile = nil
+                keychain.delete(account: Self.tokenKeychainAccount)
+            }
+        }
+    }
+
+    public static func validateEndpointURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else {
+            return nil
+        }
+        if scheme == "https" { return url }
+        if scheme == "http" && (host == "127.0.0.1" || host == "localhost") { return url }
+        return nil
+    }
+
+    public func isSignedIn() -> Bool {
+        if tokens == nil {
+            tokens = Self.loadTokens(from: keychain)
+        }
+        guard let tokens, !endpointURLString.isEmpty else { return false }
+        return tokens.endpointURL == endpointURLString
+    }
+
+    public func currentProfile() -> M365UserProfile? {
+        cachedProfile
+    }
+
+    public func authStatus() -> M365AuthStatus {
+        if isSignedIn() {
+            return M365AuthStatus(
+                configuredURL: endpointURLString,
+                serverName: endpointDisplayName,
+                detectedFrom: endpointDetectedFrom,
+                signedIn: true,
+                userName: cachedProfile?.displayName,
+                userEmail: cachedProfile?.email,
+                message: cachedProfile.map { "Signed in via \(endpointDisplayName) as \($0.email)" } ?? "Connected via \(endpointDisplayName)"
+            )
+        }
+        if endpointURLString.isEmpty {
+            return M365AuthStatus(
+                configuredURL: "",
+                serverName: "Teams & Outlook MCP",
+                detectedFrom: nil,
+                signedIn: false,
+                message: "Paste your Teams & Outlook MCP server URL to sign in"
+            )
+        }
+        let sourceHint = endpointDetectedFrom.map { " (auto-detected from \($0))" } ?? ""
+        return M365AuthStatus(
+            configuredURL: endpointURLString,
+            serverName: endpointDisplayName,
+            detectedFrom: endpointDetectedFrom,
+            signedIn: false,
+            message: "Ready to sign in with \(endpointDisplayName)\(sourceHint)"
+        )
+    }
+
+    public func signOut() {
+        tokens = nil
+        mcpSessionId = nil
+        toolStrategy = nil
+        cachedProfile = nil
+        keychain.delete(account: Self.tokenKeychainAccount)
+    }
+
+    // MARK: - Dynamic OAuth 2.1 Discovery (RFC 9728 + RFC 8414) + PKCE Loopback Sign-In
+
+    public func signIn(endpointURL: String? = nil, openBrowser: @Sendable (URL) -> Void) async throws -> M365UserProfile {
+        if let endpointURL {
+            try setEndpointURL(endpointURL)
+        }
+        guard let mcpEndpoint = Self.validateEndpointURL(endpointURLString) else {
+            throw endpointURLString.isEmpty
+                ? M365MCPError.endpointNotConfigured
+                : M365MCPError.invalidEndpointURL(endpointURLString)
+        }
+
+        // 1. Discover OAuth 2.1 Authorization Server metadata (RFC 9728 -> RFC 8414 -> convention fallback)
+        let metadata = try await discoverOAuthMetadata(for: mcpEndpoint)
+
+        // 2. PKCE S256 verifier + challenge + CSRF state
+        let verifier = Self.randomBase64URL(byteCount: 32)
+        let challenge = Self.sha256Base64URL(verifier)
+        let state = Self.randomBase64URL(byteCount: 24)
+
+        // 3. Start ephemeral localhost loopback server (0 idle sockets when not signing in)
+        let callbackServer = try LoopbackOAuthServer(expectedState: state)
+        defer { callbackServer.stop() }
+
+        let port = try await callbackServer.startAndGetPort()
+        let redirectURI = "http://127.0.0.1:\(port)/callback"
+
+        // 4. Dynamic Client Registration (RFC 7591)
+        guard let regEndpoint = metadata.registrationEndpoint else {
+            throw M365MCPError.oauthRegistrationFailed("Server does not advertise a dynamic client registration_endpoint.")
+        }
+        let clientId = try await registerDynamicClient(registrationEndpoint: regEndpoint, redirectURI: redirectURI)
+
+        guard var comps = URLComponents(url: metadata.authorizationEndpoint, resolvingAgainstBaseURL: false) else {
+            throw M365MCPError.oauthDiscoveryFailed("Invalid authorization endpoint URL")
+        }
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "client_id", value: clientId),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "resource", value: mcpEndpoint.absoluteString)
+        ]
+        if !metadata.scope.isEmpty {
+            queryItems.append(URLQueryItem(name: "scope", value: metadata.scope))
+        }
+        comps.queryItems = queryItems
+        guard let authURL = comps.url else {
+            throw M365MCPError.oauthDiscoveryFailed("Could not compose authorize URL")
+        }
+
+        // 5. Deliver sign-in URL to UI (for copyable Anthropic-style modal + browser launch) & wait for loopback callback
+        openBrowser(authURL)
+        let callbackResult = try await callbackServer.waitForCode(expectedState: state, timeoutSeconds: 300)
+
+        // 6. Exchange authorization code for access + refresh tokens
+        let newTokens = try await exchangeCode(
+            tokenEndpoint: metadata.tokenEndpoint,
+            mcpEndpoint: mcpEndpoint,
+            code: callbackResult.code,
+            clientId: clientId,
+            redirectURI: redirectURI,
+            codeVerifier: verifier
+        )
+        self.tokens = newTokens
+        self.mcpSessionId = nil
+        self.toolStrategy = nil
+        saveTokens(newTokens)
+
+        // 7. Verify session & load user's Microsoft 365 profile
+        let profile = try await fetchMyProfile(forceRefresh: true)
+        return profile
+    }
+
+    private func discoverOAuthMetadata(for mcpEndpoint: URL) async throws -> OAuthServerMetadata {
+        guard var originComps = URLComponents(url: mcpEndpoint, resolvingAgainstBaseURL: false) else {
+            throw M365MCPError.oauthDiscoveryFailed("Invalid endpoint URL")
+        }
+        let endpointPath = originComps.path
+        originComps.path = ""
+        originComps.query = nil
+        originComps.fragment = nil
+        guard let originURL = originComps.url else {
+            throw M365MCPError.oauthDiscoveryFailed("Missing server origin")
+        }
+
+        // Step A: RFC 9728 Protected Resource Metadata (exact path-insertion via URLComponents)
+        var discoveredAuthServers: [URL] = []
+        var protectedScopes: [String] = []
+        var prmCandidates: [URL] = []
+        var prmWithPath = originComps
+        prmWithPath.path = "/.well-known/oauth-protected-resource" + endpointPath
+        if let u = prmWithPath.url { prmCandidates.append(u) }
+        var prmRoot = originComps
+        prmRoot.path = "/.well-known/oauth-protected-resource"
+        if let u = prmRoot.url { prmCandidates.append(u) }
+
+        for candidate in prmCandidates {
+            if let json = await fetchJSON(url: candidate) {
+                if let servers = json["authorization_servers"] as? [String] {
+                    discoveredAuthServers = servers.compactMap { Self.validateEndpointURL($0) }
+                }
+                if let scopes = json["scopes_supported"] as? [String] {
+                    protectedScopes = scopes
+                }
+                if let resName = json["resource_name"] as? String, !resName.isEmpty {
+                    self.endpointDisplayName = resName
+                }
+                if !discoveredAuthServers.isEmpty { break }
+            }
+        }
+
+        // Step B: RFC 8414 Authorization Server Metadata (prefer metadata advertising registration_endpoint)
+        var asMetadataCandidates: [URL] = []
+        for authServer in discoveredAuthServers {
+            if var c = URLComponents(url: authServer, resolvingAgainstBaseURL: false) {
+                let p = c.path == "/" ? "" : c.path
+                c.path = "/.well-known/oauth-authorization-server" + p
+                if let u = c.url { asMetadataCandidates.append(u) }
+            }
+            asMetadataCandidates.append(authServer.appendingPathComponent(".well-known/oauth-authorization-server"))
+        }
+        asMetadataCandidates.append(originURL.appendingPathComponent(".well-known/oauth-authorization-server"))
+
+        var fallbackMeta: OAuthServerMetadata? = nil
+        for candidate in asMetadataCandidates {
+            if let json = await fetchJSON(url: candidate),
+               let parsed = Self.parseOAuthMetadata(json: json, fallbackScopes: protectedScopes) {
+                if parsed.registrationEndpoint != nil {
+                    return parsed
+                }
+                if fallbackMeta == nil { fallbackMeta = parsed }
+            }
+        }
+        if let fallbackMeta { return fallbackMeta }
+
+        // Step C: Standard MCP relative fallback (`/oauth/authorize`, `/oauth/token`, `/oauth/register`)
+        let base = mcpEndpoint.absoluteString.hasSuffix("/")
+            ? String(mcpEndpoint.absoluteString.dropLast())
+            : mcpEndpoint.absoluteString
+        guard let authURL = URL(string: "\(base)/oauth/authorize"),
+              let tokenURL = URL(string: "\(base)/oauth/token"),
+              let regURL = URL(string: "\(base)/oauth/register") else {
+            throw M365MCPError.oauthDiscoveryFailed("Could not resolve OAuth endpoints for \(mcpEndpoint.host ?? "")")
+        }
+        return OAuthServerMetadata(
+            authorizationEndpoint: authURL,
+            tokenEndpoint: tokenURL,
+            registrationEndpoint: regURL,
+            scope: protectedScopes.first ?? "mcp"
+        )
+    }
+
+    public static func parseOAuthMetadata(json: [String: Any], fallbackScopes: [String] = []) -> OAuthServerMetadata? {
+        guard let authStr = json["authorization_endpoint"] as? String,
+              let tokenStr = json["token_endpoint"] as? String,
+              let authURL = validateEndpointURL(authStr),
+              let tokenURL = validateEndpointURL(tokenStr) else {
+            return nil
+        }
+        let regURL = (json["registration_endpoint"] as? String).flatMap { validateEndpointURL($0) }
+        let advertisedScopes = (json["scopes_supported"] as? [String]) ?? fallbackScopes
+        let chosenScope: String
+        if advertisedScopes.contains("mcp") {
+            chosenScope = "mcp"
+        } else if let first = advertisedScopes.first {
+            chosenScope = first
+        } else {
+            chosenScope = "mcp"
+        }
+        return OAuthServerMetadata(
+            authorizationEndpoint: authURL,
+            tokenEndpoint: tokenURL,
+            registrationEndpoint: regURL,
+            scope: chosenScope
+        )
+    }
+
+    private func fetchJSON(url: URL) async -> [String: Any]? {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await session.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return json
+    }
+
+    // MARK: - Real Microsoft 365 Reads (Teams + Outlook)
+
+    public func fetchMyProfile(forceRefresh: Bool = false) async throws -> M365UserProfile {
+        if !forceRefresh, let cachedProfile { return cachedProfile }
+        let json = try await callM365(op: "graphs__get_my_profile", args: [:])
+        guard let id = json["id"] as? String else {
+            throw M365MCPError.serverToolError("Could not read Microsoft 365 profile ID.")
+        }
+        let name = (json["displayName"] as? String) ?? "You"
+        let email = (json["mail"] as? String) ?? (json["userPrincipalName"] as? String) ?? ""
+        let profile = M365UserProfile(id: id, displayName: name, email: email)
+        self.cachedProfile = profile
+        return profile
+    }
+
+    public func syncTeamsAndOutlook(chatLimit: Int = 18, mailLimit: Int = 25) async throws -> (
+        profile: M365UserProfile,
+        teamsThreads: [ThreadDetail],
+        outlookThreads: [ThreadDetail]
+    ) {
+        let profile = try await fetchMyProfile()
+        async let teamsTask = syncTeamsChats(profile: profile, limit: chatLimit)
+        async let mailTask = syncOutlookMail(profile: profile, limit: mailLimit)
+        let (teams, mail) = try await (teamsTask, mailTask)
+        return (profile, teams, mail)
+    }
+
+    private func syncTeamsChats(profile: M365UserProfile, limit: Int) async throws -> [ThreadDetail] {
+        let chatsResp = try await callM365(op: "graphs__list_chats", args: ["top": limit])
+        let chatDicts = chatsResp["value"] as? [[String: Any]] ?? []
+        guard !chatDicts.isEmpty else { return [] }
+
+        let indexedChats = Array(chatDicts.prefix(limit).enumerated())
+        var results: [(Int, ThreadDetail)] = []
+
+        await withTaskGroup(of: (Int, ThreadDetail)?.self) { group in
+            var nextIdx = 0
+            let maxConcurrent = 5
+
+            func enqueueNext() {
+                guard nextIdx < indexedChats.count else { return }
+                let (idx, chat) = indexedChats[nextIdx]
+                nextIdx += 1
+                guard (chat["id"] as? String) != nil else { return }
+                let chatMeta = Self.extractChatMeta(chat: chat, myUserId: profile.id, myEmail: profile.email)
+                group.addTask { [self] in
+                    guard let thread = await self.fetchSingleTeamsThread(
+                        meta: chatMeta,
+                        myUserId: profile.id,
+                        myDisplayName: profile.displayName
+                    ) else {
+                        return nil
+                    }
+                    return (idx, thread)
+                }
+            }
+
+            for _ in 0..<min(maxConcurrent, indexedChats.count) {
+                enqueueNext()
+            }
+
+            while let item = await group.next() {
+                if let item { results.append(item) }
+                enqueueNext()
+            }
+        }
+
+        return results.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+
+    private func fetchSingleTeamsThread(meta: TeamsChatMeta, myUserId: String, myDisplayName: String) async -> ThreadDetail? {
+        let msgsResp = try? await callM365(
+            op: "graphs__list_chat_messages",
+            args: ["chatId": meta.chatId, "top": 10]
+        )
+        let rawMsgs = msgsResp?["value"] as? [[String: Any]] ?? []
+        return Self.buildTeamsThread(meta: meta, rawMessages: rawMsgs, myUserId: myUserId, myDisplayName: myDisplayName)
+    }
+
+    private func syncOutlookMail(profile: M365UserProfile, limit: Int) async throws -> [ThreadDetail] {
+        let mailResp = try await callM365(op: "graphs__list_mail", args: ["top": limit])
+        let items = mailResp["value"] as? [[String: Any]] ?? []
+        return items.compactMap { Self.buildOutlookThread(rawMail: $0, myEmail: profile.email) }
+    }
+
+    public func fetchFullMailBody(messageId: String) async throws -> String? {
+        let resp = try await callM365(op: "graphs__get_mail", args: ["messageId": messageId])
+        if let readable = resp["readableText"] as? String, !readable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return readable.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let body = resp["body"] as? [String: Any], let content = body["content"] as? String {
+            return Self.stripHTML(content)
+        }
+        if let preview = resp["bodyPreview"] as? String, !preview.isEmpty {
+            return preview
+        }
+        return nil
+    }
+
+    public func fetchLatestTeamsMessages(chatId: String, threadId: String) async throws -> [MessageItem] {
+        let profile = try await fetchMyProfile()
+        let resp = try await callM365(op: "graphs__list_chat_messages", args: ["chatId": chatId, "top": 20])
+        let rawMsgs = resp["value"] as? [[String: Any]] ?? []
+        return Self.parseTeamsMessages(rawMessages: rawMsgs, threadId: threadId, myUserId: profile.id)
+    }
+
+    // MARK: - REAL External Delivery (ONLY on Explicit User Action)
+
+    public func sendTeamsMessage(
+        chatId: String,
+        recipientType: String,
+        recipientTarget: String,
+        text: String
+    ) async -> ExternalDeliveryResult {
+        guard isSignedIn() else {
+            return ExternalDeliveryResult(delivered: false, message: "Sign in to Microsoft 365 in Connections to send to Teams.")
+        }
+
+        let recipientObj: [String: Any]
+        switch recipientType {
+        case "self":
+            recipientObj = ["type": "self"]
+        case "people":
+            let people = recipientTarget
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !people.isEmpty else {
+                return ExternalDeliveryResult(delivered: false, message: "Missing Teams recipient email for this 1:1 chat.")
+            }
+            recipientObj = ["type": "people", "people": people]
+        default:
+            recipientObj = ["type": "chat", "name": recipientTarget, "id": chatId]
+        }
+
+        do {
+            let resp = try await callM365(op: "graphs__send_chat_message", args: [
+                "chatId": chatId,
+                "recipient": recipientObj,
+                "body": [
+                    "contentType": "text",
+                    "content": text
+                ]
+            ])
+            let msgId = resp["id"] as? String
+            return ExternalDeliveryResult(delivered: true, serverMessageId: msgId, message: "Delivered to \(recipientTarget) on Teams")
+        } catch {
+            return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
+        }
+    }
+
+    public func replyToOutlookMail(messageId: String, comment: String, replyAll: Bool = false) async -> ExternalDeliveryResult {
+        guard isSignedIn() else {
+            return ExternalDeliveryResult(delivered: false, message: "Sign in to Microsoft 365 in Connections to send Outlook replies.")
+        }
+        do {
+            _ = try await callM365(op: "graphs__reply_to_mail", args: [
+                "messageId": messageId,
+                "comment": comment,
+                "replyAll": replyAll
+            ])
+            return ExternalDeliveryResult(delivered: true, message: "Email reply sent via Outlook")
+        } catch {
+            return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
+        }
+    }
+
+    // MARK: - Pure M365 Parsers & Smart Signal-to-Noise Classifiers (Unit-Testable)
+
+    public struct TeamsChatMeta: Sendable {
+        public let chatId: String
+        public let chatType: String
+        public let topic: String?
+        public let displayTitle: String
+        public let memberCount: Int
+        public let otherMemberEmails: [String]
+        public let lastReadDate: Date?
+        public let lastUpdatedDate: Date
+        public let webUrl: String?
+    }
+
+    public static func extractChatMeta(chat: [String: Any], myUserId: String, myEmail: String) -> TeamsChatMeta {
+        let chatId = (chat["id"] as? String) ?? UUID().uuidString
+        let chatType = (chat["chatType"] as? String) ?? "group"
+        let topic = (chat["topic"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let webUrl = chat["webUrl"] as? String
+
+        let members = chat["members"] as? [[String: Any]] ?? []
+        var otherNames: [String] = []
+        var otherEmails: [String] = []
+        for m in members {
+            let uid = m["userId"] as? String
+            let email = m["email"] as? String
+            let name = (m["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isMe = (uid != nil && uid == myUserId)
+                || (email != nil && !myEmail.isEmpty && email!.lowercased() == myEmail.lowercased())
+            if !isMe {
+                if let name, !name.isEmpty { otherNames.append(name) }
+                if let email, !email.isEmpty { otherEmails.append(email) }
+            }
+        }
+
+        let displayTitle: String
+        if let topic, !topic.isEmpty {
+            displayTitle = topic
+        } else if !otherNames.isEmpty {
+            displayTitle = otherNames.prefix(3).joined(separator: ", ")
+        } else {
+            displayTitle = "Notes to self"
+        }
+
+        let viewpoint = chat["viewpoint"] as? [String: Any]
+        let lastReadDate = parseISO8601(viewpoint?["lastMessageReadDateTime"] as? String)
+        let lastUpdatedDate = parseISO8601(chat["lastUpdatedDateTime"] as? String) ?? Date()
+
+        return TeamsChatMeta(
+            chatId: chatId,
+            chatType: chatType,
+            topic: (topic?.isEmpty == false) ? topic : nil,
+            displayTitle: displayTitle,
+            memberCount: max(members.count, otherNames.count + 1),
+            otherMemberEmails: otherEmails,
+            lastReadDate: lastReadDate,
+            lastUpdatedDate: lastUpdatedDate,
+            webUrl: webUrl
+        )
+    }
+
+    public static func parseTeamsMessages(
+        rawMessages: [[String: Any]],
+        threadId: String,
+        myUserId: String
+    ) -> [MessageItem] {
+        var parsed: [MessageItem] = []
+        for msg in rawMessages {
+            guard let id = msg["id"] as? String else { continue }
+            let text = (msg["readableText"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !text.isEmpty else { continue }
+
+            let fromObj = msg["from"] as? [String: Any]
+            let userObj = fromObj?["user"] as? [String: Any]
+            let appObj = fromObj?["application"] as? [String: Any]
+            let fromUserId = userObj?["id"] as? String
+            let authorName = (userObj?["displayName"] as? String)
+                ?? (appObj?["displayName"] as? String)
+                ?? (msg["from"] as? String)
+                ?? "Teams"
+            let isFromUser = (fromUserId != nil && fromUserId == myUserId)
+            let ts = parseISO8601(msg["createdDateTime"] as? String) ?? Date()
+
+            parsed.append(MessageItem(
+                id: "teams-msg-\(id)",
+                threadId: threadId,
+                authorName: isFromUser ? "You" : authorName,
+                isFromUser: isFromUser,
+                body: text,
+                timestamp: ts
+            ))
+        }
+        return parsed.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    /// Checks whether a message explicitly mentions the user's first name or full name (word-boundary safe).
+    public static func textMentionsUser(_ text: String, displayName: String) -> Bool {
+        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, trimmedName.lowercased() != "you" else { return false }
+
+        let parts = trimmedName.split(separator: " ").map(String.init)
+        var needles: [String] = [trimmedName]
+        if let first = parts.first, first.count >= 3 {
+            needles.append(first)
+        }
+        for needle in needles {
+            let escaped = NSRegularExpression.escapedPattern(for: needle)
+            let pattern = "(?i)(?:@|\\b)\(escaped)\\b"
+            if text.range(of: pattern, options: .regularExpression) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func buildTeamsThread(
+        meta: TeamsChatMeta,
+        rawMessages: [[String: Any]],
+        myUserId: String,
+        myDisplayName: String = ""
+    ) -> ThreadDetail? {
+        let threadId = "teams-live-\(meta.chatId)"
+        let messages = parseTeamsMessages(rawMessages: rawMessages, threadId: threadId, myUserId: myUserId)
+        guard let latest = messages.last else { return nil }
+
+        let youRepliedLast = latest.isFromUser
+        let isUnread: Bool
+        if youRepliedLast {
+            isUnread = false
+        } else if let lastRead = meta.lastReadDate {
+            isUnread = latest.timestamp > lastRead.addingTimeInterval(2)
+        } else {
+            isUnread = true
+        }
+
+        // Messages from others since your last reply (or last 3 messages)
+        let recentOthers: [MessageItem] = {
+            if let lastMineIdx = messages.lastIndex(where: { $0.isFromUser }) {
+                return Array(messages[(lastMineIdx + 1)...])
+            }
+            return Array(messages.suffix(3))
+        }()
+        let mentionedYou = recentOthers.contains { textMentionsUser($0.body, displayName: myDisplayName) }
+        let asksQuestion = recentOthers.contains {
+            let noURL = $0.body.replacingOccurrences(of: "https?://\\S+", with: "", options: .regularExpression)
+            return noURL.contains("?")
+        }
+
+        let isDirect = meta.chatType == "oneOnOne" || meta.memberCount <= 2
+        let isLargeOrMeeting = meta.chatType == "meeting" || meta.memberCount >= 7
+
+        let replyState: ReplyState
+        let bucket: InboxBucket
+        let priority: ThreadPriority
+        var whyBadge: String? = nil
+        var hiddenReason: String? = nil
+
+        if youRepliedLast {
+            replyState = .youReplied
+            bucket = .inProgress
+            priority = .low
+            whyBadge = "You replied"
+        } else if isDirect {
+            if Self.isPureClosingAcknowledgment(latest.body) && messages.contains(where: { $0.isFromUser }) {
+                replyState = .none
+                bucket = .inProgress
+                priority = .low
+                whyBadge = "Acknowledged"
+            } else {
+                replyState = .needsYourReply
+                bucket = .needsYou
+                priority = isUnread ? .high : .medium
+                whyBadge = "Direct"
+            }
+        } else if isLargeOrMeeting {
+            if mentionedYou {
+                replyState = .needsYourReply
+                bucket = .needsYou
+                priority = .high
+                whyBadge = "Mentioned"
+            } else {
+                replyState = .automated
+                bucket = .hidden
+                priority = .low
+                hiddenReason = meta.chatType == "meeting"
+                    ? "Meeting chat (\(meta.memberCount))"
+                    : "\(meta.memberCount)-person chat"
+            }
+        } else {
+            // Small group (3-6 people): only surface to Needs reply if mentioned or asked a question
+            if mentionedYou || asksQuestion {
+                replyState = .needsYourReply
+                bucket = .needsYou
+                priority = mentionedYou ? .high : (isUnread ? .medium : .low)
+                whyBadge = mentionedYou ? "Mentioned" : nil
+            } else {
+                replyState = .none
+                bucket = .inProgress
+                priority = .low
+                whyBadge = "Group update"
+            }
+        }
+
+        let recipientType: String
+        let recipientTarget: String
+        if meta.otherMemberEmails.isEmpty && meta.topic == nil {
+            recipientType = "self"
+            recipientTarget = "Yourself"
+        } else if meta.chatType == "oneOnOne", let firstEmail = meta.otherMemberEmails.first {
+            recipientType = "people"
+            recipientTarget = firstEmail
+        } else if let topic = meta.topic {
+            recipientType = "chat"
+            recipientTarget = topic
+        } else if !meta.otherMemberEmails.isEmpty {
+            recipientType = "people"
+            recipientTarget = meta.otherMemberEmails.joined(separator: ",")
+        } else {
+            recipientType = "chat"
+            recipientTarget = meta.displayTitle
+        }
+
+        let cleanPreview = OrcaBridge.cleanPreviewText(latest.body, maxLength: 150)
+        let senderLabel = (meta.chatType == "oneOnOne") ? meta.displayTitle : latest.authorName
+        let channelLabel: String? = (meta.chatType == "oneOnOne") ? nil : meta.displayTitle
+        let titleText = (meta.chatType == "oneOnOne")
+            ? String(cleanPreview.prefix(92))
+            : meta.displayTitle
+        let previewText = (meta.chatType == "oneOnOne")
+            ? (youRepliedLast ? "You: \(cleanPreview)" : cleanPreview)
+            : (youRepliedLast ? "You: \(cleanPreview)" : "\(latest.authorName): \(cleanPreview)")
+
+        let whereLabel = meta.chatType == "oneOnOne"
+            ? "Direct chat on Microsoft Teams"
+            : "\(meta.displayTitle) on Microsoft Teams"
+
+        return ThreadDetail(
+            summary: InboxRowSummary(
+                id: threadId,
+                source: .teams,
+                scope: .work,
+                bucket: bucket,
+                replyState: replyState,
+                priority: priority,
+                isUnread: bucket == .hidden ? false : isUnread,
+                senderName: senderLabel,
+                channelOrWorkspace: channelLabel,
+                title: titleText,
+                preview: String(previewText.prefix(150)),
+                whyBadge: whyBadge,
+                hiddenReason: hiddenReason,
+                updatedAt: latest.timestamp,
+                externalId: meta.chatId,
+                recipientType: recipientType,
+                recipientTarget: recipientTarget,
+                webUrl: meta.webUrl
+            ),
+            whereLabel: whereLabel,
+            messages: messages,
+            draftRecipientLabel: "Reply in \(meta.displayTitle)"
+        )
+    }
+
+    public static func buildOutlookThread(rawMail: [String: Any], myEmail: String) -> ThreadDetail? {
+        guard let id = rawMail["id"] as? String else { return nil }
+        let subject = ((rawMail["subject"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "(No subject)"
+        let preview = OrcaBridge.cleanPreviewText((rawMail["bodyPreview"] as? String) ?? "", maxLength: 150)
+        let isRead = (rawMail["isRead"] as? Bool) ?? true
+        let webUrl = rawMail["webLink"] as? String
+        let receivedAt = parseISO8601(rawMail["receivedDateTime"] as? String)
+            ?? parseISO8601(rawMail["sentDateTime"] as? String)
+            ?? Date()
+
+        let (senderName, senderEmail) = Self.extractOutlookSender(from: rawMail)
+        let resolvedSender = !senderName.isEmpty ? senderName : (!senderEmail.isEmpty ? senderEmail : "Unknown sender")
+
+        let automationReason = classifyAutomatedEmail(senderName: resolvedSender, senderEmail: senderEmail, subject: subject)
+        let isFromMe = !myEmail.isEmpty && senderEmail.lowercased() == myEmail.lowercased()
+
+        let bucket: InboxBucket
+        let replyState: ReplyState
+        let priority: ThreadPriority
+        if automationReason != nil {
+            bucket = .hidden
+            replyState = .automated
+            priority = .low
+        } else if isFromMe {
+            bucket = .inProgress
+            replyState = .youReplied
+            priority = .low
+        } else {
+            bucket = .needsYou
+            replyState = .needsYourReply
+            priority = isRead ? .medium : .high
+        }
+
+        let threadId = "outlook-live-\(id)"
+        return ThreadDetail(
+            summary: InboxRowSummary(
+                id: threadId,
+                source: .outlook,
+                scope: .work,
+                bucket: bucket,
+                replyState: replyState,
+                priority: priority,
+                isUnread: !isRead && automationReason == nil && !isFromMe,
+                senderName: resolvedSender,
+                channelOrWorkspace: nil,
+                title: subject,
+                preview: preview,
+                whyBadge: isFromMe ? "You sent" : nil,
+                hiddenReason: automationReason,
+                updatedAt: receivedAt,
+                externalId: id,
+                recipientType: "mail",
+                recipientTarget: senderEmail.isEmpty ? resolvedSender : senderEmail,
+                webUrl: webUrl
+            ),
+            whereLabel: "Outlook · \(senderEmail.isEmpty ? resolvedSender : senderEmail)",
+            messages: [
+                MessageItem(
+                    id: "outlook-msg-\(id)",
+                    threadId: threadId,
+                    authorName: isFromMe ? "You" : resolvedSender,
+                    isFromUser: isFromMe,
+                    body: preview.isEmpty ? subject : preview,
+                    timestamp: receivedAt
+                )
+            ],
+            draftRecipientLabel: "Reply to \(resolvedSender)"
+        )
+    }
+
+    /// Extracts sender name and email from standard Microsoft Graph dicts (`from.emailAddress`, `sender.emailAddress`)
+    /// as well as flat string representations (`"Name <email@domain>"` or `"email@domain"`).
+    public static func extractOutlookSender(from rawMail: [String: Any]) -> (name: String, email: String) {
+        for key in ["from", "sender"] {
+            if let wrapper = rawMail[key] as? [String: Any] {
+                let ea = (wrapper["emailAddress"] as? [String: Any]) ?? wrapper
+                let name = (ea["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let addr = (ea["address"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? (ea["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? ""
+                if !name.isEmpty || !addr.isEmpty {
+                    return (name, addr)
+                }
+            } else if let str = rawMail[key] as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if let lt = trimmed.firstIndex(of: "<"), let gt = trimmed.firstIndex(of: ">"), lt < gt {
+                    let name = String(trimmed[..<lt]).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+                    let addr = String(trimmed[trimmed.index(after: lt)..<gt]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (name, addr)
+                }
+                if trimmed.contains("@") {
+                    return ("", trimmed)
+                }
+                return (trimmed, "")
+            }
+        }
+        return ("", "")
+    }
+
+    /// Detects short closing acknowledgments (`"thanks man"`, `"awesome!!"`, `"ok"`, `"👍"`) that don't require another reply.
+    public static func isPureClosingAcknowledgment(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 32, !trimmed.contains("?") else { return false }
+        let normalized = trimmed.lowercased()
+            .replacingOccurrences(of: "[^a-z0-9\\s👍🙏👌✅🎉]", with: "", options: .regularExpression)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let words = normalized.split(separator: " ")
+        guard words.count <= 4 else { return false }
+        let ackSet: Set<String> = [
+            "ok", "okay", "k", "kk", "got it", "noted", "roger", "sure", "yep", "yes", "ya",
+            "thanks", "thank you", "thx", "ty", "thnaks", "thanks man", "thnaks man", "thanks a lot", "many thanks",
+            "awesome", "great", "nice", "cool", "perfect", "sounds good", "looks good", "all good", "cheers",
+            "danke", "super", "passt", "alles klar", "top", "👍", "🙏", "👌", "✅", "🎉"
+        ]
+        return ackSet.contains(normalized)
+    }
+
+    public static func classifyAutomatedEmail(senderName: String, senderEmail: String, subject: String) -> String? {
+        let email = senderEmail.lowercased()
+        let name = senderName.lowercased()
+        let subj = subject.lowercased()
+
+        if email.contains("azuredevops@") || name.contains("azure devops")
+            || subj.hasPrefix("[pr build") || subj.hasPrefix("[build ") || subj.hasPrefix("[release") || subj.hasPrefix("pr - ") {
+            return "CI / DevOps"
+        }
+        if email.contains(".agent@") || email.contains("bot@") || email.contains("notifications@github.com")
+            || email.contains("gitlab") || email.contains("jira@") || email.contains("confluence@")
+            || email.contains("linear.app") || email.contains("vercel.com") || email.contains("airtable.com")
+            || email.contains("figma.com") || email.contains("notion.so") {
+            return "Automated tool notice"
+        }
+        if email.contains("noreply") || email.contains("no-reply") || email.contains("donotreply") || email.contains("mailer-daemon") {
+            return "No-reply automated mail"
+        }
+        let rsvpPrefixes = [
+            "accepted:", "declined:", "tentative:", "canceled:", "cancelled:",
+            "angenommen:", "abgelehnt:", "mit vorbehalt:", "abgesagt:"
+        ]
+        if rsvpPrefixes.contains(where: { subj.hasPrefix($0) }) {
+            return "Calendar RSVP"
+        }
+        let alertTokens = [
+            "angebot@", "alert@", "alerts@", "newsletter@", "digest@",
+            "marketing@", "updates@", "suchen.", "billing@", "receipts@", "invoice@",
+            "kundenservice@", "service@", "info@"
+        ]
+        if alertTokens.contains(where: { email.contains($0) }) {
+            return "Newsletter / Alert"
+        }
+        return nil
+    }
+
+    // MARK: - Streamable HTTP MCP Transport + Dynamic Tool Routing
+
+    private func callM365(op: String, args: [String: Any]) async throws -> [String: Any] {
+        try await ensureInitialized()
+
+        let rpcParams: [String: Any]
+        switch toolStrategy {
+        case .dispatcher(let toolName, let area):
+            rpcParams = [
+                "name": toolName,
+                "arguments": [
+                    "area": area,
+                    "op": op,
+                    "args": args
+                ]
+            ]
+        case .direct(let map):
+            let shortOp = op.replacingOccurrences(of: "graphs__", with: "")
+            let resolved = map[op] ?? map["microsoft_365__\(op)"] ?? map[shortOp] ?? "microsoft_365__\(op)"
+            rpcParams = [
+                "name": resolved,
+                "arguments": args
+            ]
+        case .none:
+            rpcParams = [
+                "name": "microsoft_365__\(op)",
+                "arguments": args
+            ]
+        }
+
+        let rpcResult = try await sendRPC(method: "tools/call", params: rpcParams)
+
+        if (rpcResult["isError"] as? Bool) == true {
+            let msg = Self.extractContentText(from: rpcResult) ?? "Microsoft 365 tool error"
+            throw M365MCPError.serverToolError(msg)
+        }
+
+        // Prefer full Graph JSON in `content[0].text` (some MCP gateways put a slimmed summary in `structuredContent`
+        // that omits `from.emailAddress`, `bodyPreview`, or `webLink`). Fall back to `structuredContent` if text isn't JSON.
+        if let text = Self.extractContentText(from: rpcResult),
+           let data = text.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return parsed
+        }
+        if let structured = rpcResult["structuredContent"] as? [String: Any] {
+            return structured
+        }
+        return rpcResult
+    }
+
+    private func ensureInitialized() async throws {
+        if mcpSessionId != nil && toolStrategy != nil { return }
+        if let existing = initTask {
+            try await existing.value
+            return
+        }
+        let task = Task { [self] in
+            _ = try await self.sendRPC(
+                method: "initialize",
+                params: [
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": [:],
+                    "clientInfo": ["name": "Copycat", "version": "0.4.0"]
+                ]
+            )
+            _ = try? await self.sendNotification(method: "notifications/initialized", params: [:])
+
+            if let toolsRes = try? await self.sendRPC(method: "tools/list", params: [:]),
+               let tools = toolsRes["tools"] as? [[String: Any]] {
+                self.setToolStrategy(Self.detectToolStrategy(from: tools))
+            }
+        }
+        initTask = task
+        defer { initTask = nil }
+        try await task.value
+    }
+
+    private func setToolStrategy(_ strategy: ToolStrategy) {
+        self.toolStrategy = strategy
+    }
+
+    private static func detectToolStrategy(from tools: [[String: Any]]) -> ToolStrategy {
+        // 1. Detect multi-area dispatcher tool (`inputSchema.properties` has `area` + `op` + `args`)
+        for tool in tools {
+            guard let name = tool["name"] as? String,
+                  let schema = tool["inputSchema"] as? [String: Any],
+                  let props = schema["properties"] as? [String: Any] else { continue }
+            if props["area"] != nil && props["op"] != nil && props["args"] != nil {
+                return .dispatcher(toolName: name, area: "microsoft_365")
+            }
+        }
+        // 2. Otherwise map direct Graph tools by suffix
+        var map: [String: String] = [:]
+        for tool in tools {
+            guard let name = tool["name"] as? String else { continue }
+            map[name] = name
+            if let range = name.range(of: "graphs__") {
+                map[String(name[range.lowerBound...])] = name
+                map[String(name[range.upperBound...])] = name
+            }
+        }
+        return .direct(nameByOp: map)
+    }
+
+    private func sendRPC(method: String, params: [String: Any], retriedAuth: Bool = false) async throws -> [String: Any] {
+        guard let mcpEndpoint = Self.validateEndpointURL(endpointURLString) else {
+            throw M365MCPError.endpointNotConfigured
+        }
+        let token = try await validAccessToken()
+        let reqId = rpcCounter
+        rpcCounter += 1
+
+        var req = URLRequest(url: mcpEndpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("2025-06-18", forHTTPHeaderField: "Mcp-Protocol-Version")
+        if let mcpSessionId {
+            req.setValue(mcpSessionId, forHTTPHeaderField: "Mcp-Session-Id")
+        }
+
+        let payload: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": reqId,
+            "method": method,
+            "params": params
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw M365MCPError.rpcFailed("Invalid HTTP response")
+        }
+
+        if let newSession = http.value(forHTTPHeaderField: "Mcp-Session-Id"), !newSession.isEmpty {
+            self.mcpSessionId = newSession
+        }
+
+        if http.statusCode == 401 && !retriedAuth {
+            try await refreshAccessToken()
+            self.mcpSessionId = nil
+            self.toolStrategy = nil
+            return try await sendRPC(method: method, params: params, retriedAuth: true)
+        }
+
+        guard (200..<300).contains(http.statusCode) else {
+            let bodyText = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            throw M365MCPError.rpcFailed("HTTP \(http.statusCode): \(bodyText.prefix(240))")
+        }
+
+        guard let envelope = Self.parseMCPResponseEnvelope(data: data, expectedId: reqId) else {
+            throw M365MCPError.rpcFailed("Empty or malformed MCP response")
+        }
+
+        if let err = envelope["error"] as? [String: Any] {
+            let msg = (err["message"] as? String) ?? "Unknown MCP RPC error"
+            throw M365MCPError.rpcFailed(msg)
+        }
+        return (envelope["result"] as? [String: Any]) ?? [:]
+    }
+
+    private func sendNotification(method: String, params: [String: Any]) async throws {
+        guard let mcpEndpoint = Self.validateEndpointURL(endpointURLString) else { return }
+        let token = try await validAccessToken()
+        var req = URLRequest(url: mcpEndpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("2025-06-18", forHTTPHeaderField: "Mcp-Protocol-Version")
+        if let mcpSessionId {
+            req.setValue(mcpSessionId, forHTTPHeaderField: "Mcp-Session-Id")
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        ])
+        _ = try await session.data(for: req)
+    }
+
+    public static func parseMCPResponseEnvelope(data: Data, expectedId: Int) -> [String: Any]? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        guard let raw = String(data: data, encoding: .utf8) else { return nil }
+        var lastObj: [String: Any]?
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("data:") else { continue }
+            let jsonStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            guard let jsonData = jsonStr.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { continue }
+            lastObj = obj
+            if let id = obj["id"] as? Int, id == expectedId {
+                return obj
+            }
+        }
+        return lastObj
+    }
+
+    private static func extractContentText(from result: [String: Any]) -> String? {
+        guard let content = result["content"] as? [[String: Any]] else { return nil }
+        let texts = content.compactMap { $0["text"] as? String }
+        return texts.isEmpty ? nil : texts.joined(separator: "\n")
+    }
+
+    // MARK: - OAuth Helpers
+
+    private func validAccessToken() async throws -> String {
+        if tokens == nil {
+            tokens = Self.loadTokens(from: keychain)
+        }
+        guard let current = tokens, current.endpointURL == endpointURLString else {
+            throw M365MCPError.notSignedIn
+        }
+        if let exp = current.expiresAt, exp.timeIntervalSinceNow < 60 {
+            try await refreshAccessToken()
+            guard let refreshed = tokens else { throw M365MCPError.notSignedIn }
+            return refreshed.accessToken
+        }
+        return current.accessToken
+    }
+
+    private func registerDynamicClient(registrationEndpoint: URL, redirectURI: String) async throws -> String {
+        var req = URLRequest(url: registrationEndpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "client_name": "Copycat (macOS)",
+            "redirect_uris": [redirectURI],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none"
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let clientId = json["client_id"] as? String else {
+            let text = String(data: data, encoding: .utf8) ?? "registration rejected"
+            throw M365MCPError.oauthRegistrationFailed(String(text.prefix(200)))
+        }
+        return clientId
+    }
+
+    private func exchangeCode(
+        tokenEndpoint: URL,
+        mcpEndpoint: URL,
+        code: String,
+        clientId: String,
+        redirectURI: String,
+        codeVerifier: String
+    ) async throws -> StoredOAuthTokens {
+        var req = URLRequest(url: tokenEndpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Self.formEncoded([
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirectURI,
+            "client_id": clientId,
+            "code_verifier": codeVerifier,
+            "resource": mcpEndpoint.absoluteString
+        ])
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let access = json["access_token"] as? String else {
+            let text = String(data: data, encoding: .utf8) ?? "token error"
+            throw M365MCPError.tokenExchangeFailed(String(text.prefix(200)))
+        }
+        let refresh = json["refresh_token"] as? String
+        let expiresIn = json["expires_in"] as? Double
+        return StoredOAuthTokens(
+            endpointURL: mcpEndpoint.absoluteString,
+            clientId: clientId,
+            accessToken: access,
+            refreshToken: refresh,
+            expiresAt: expiresIn.map { Date().addingTimeInterval($0) },
+            tokenEndpointURL: tokenEndpoint.absoluteString
+        )
+    }
+
+    private func refreshAccessToken() async throws {
+        if let existing = refreshTask {
+            try await existing.value
+            return
+        }
+        guard let current = tokens,
+              let refresh = current.refreshToken, !refresh.isEmpty,
+              let tokenURL = Self.validateEndpointURL(current.tokenEndpointURL) else {
+            signOut()
+            throw M365MCPError.notSignedIn
+        }
+        let task = Task { [self] in
+            var req = URLRequest(url: tokenURL)
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.httpBody = Self.formEncoded([
+                "grant_type": "refresh_token",
+                "refresh_token": refresh,
+                "client_id": current.clientId,
+                "resource": current.endpointURL
+            ])
+            let (data, response) = try await self.session.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let access = json["access_token"] as? String else {
+                self.signOut()
+                throw M365MCPError.notSignedIn
+            }
+            let nextRefresh = (json["refresh_token"] as? String) ?? refresh
+            let expiresIn = json["expires_in"] as? Double
+            let updated = StoredOAuthTokens(
+                endpointURL: current.endpointURL,
+                clientId: current.clientId,
+                accessToken: access,
+                refreshToken: nextRefresh,
+                expiresAt: expiresIn.map { Date().addingTimeInterval($0) },
+                tokenEndpointURL: current.tokenEndpointURL
+            )
+            self.applyRefreshedTokens(updated)
+        }
+        refreshTask = task
+        defer { refreshTask = nil }
+        try await task.value
+    }
+
+    private func applyRefreshedTokens(_ updated: StoredOAuthTokens) {
+        self.tokens = updated
+        saveTokens(updated)
+    }
+
+    private func saveTokens(_ tokens: StoredOAuthTokens) {
+        if let data = try? JSONEncoder().encode(tokens),
+           let str = String(data: data, encoding: .utf8) {
+            try? keychain.save(secret: str, account: Self.tokenKeychainAccount)
+        }
+    }
+
+    private static func loadTokens(from keychain: KeychainStore) -> StoredOAuthTokens? {
+        guard let raw = keychain.read(account: tokenKeychainAccount),
+              let data = raw.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(StoredOAuthTokens.self, from: data)
+    }
+
+    private static func randomBase64URL(byteCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        if status != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            for i in 0..<byteCount { bytes[i] = UInt8.random(in: 0...255, using: &rng) }
+        }
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func sha256Base64URL(_ input: String) -> String {
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return Data(digest).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func formEncoded(_ pairs: [String: String]) -> Data {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?")
+        let str = pairs
+            .map { key, value in
+                let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+                let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+                return "\(k)=\(v)"
+            }
+            .joined(separator: "&")
+        return Data(str.utf8)
+    }
+
+    private static func parseISO8601(_ str: String?) -> Date? {
+        guard let str, !str.isEmpty else { return nil }
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = withFrac.date(from: str) { return d }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: str)
+    }
+
+    /// Converts raw Microsoft Graph HTML email bodies into clean, readable prose:
+    /// strips `<head>`, `<style>`, `<script>`, HTML comments, and enterprise external-sender `CAUTION:` banners,
+    /// decodes named + numeric HTML entities, and normalizes paragraph spacing.
+    public static func stripHTML(_ html: String) -> String {
+        var text = html
+        // Remove non-content blocks & HTML comments (case-insensitive, matching across newlines)
+        let blockPatterns = [
+            "(?is)<head[^>]*>.*?</head>",
+            "(?is)<style[^>]*>.*?</style>",
+            "(?is)<script[^>]*>.*?</script>",
+            "(?is)<title[^>]*>.*?</title>",
+            "(?s)<!--.*?-->"
+        ]
+        for pattern in blockPatterns {
+            text = text.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+
+        // Convert structural tags to clean line breaks / bullets
+        text = text
+            .replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)<li[^>]*>", with: "\n• ", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)</(p|h[1-6]|blockquote|tr)>", with: "\n\n", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)</(div|li|section|article|table)>", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+
+        // Decode common named entities
+        let namedEntities: [(String, String)] = [
+            ("&nbsp;", " "), ("&#160;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+            ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"),
+            ("&rsquo;", "’"), ("&lsquo;", "‘"), ("&rdquo;", "”"), ("&ldquo;", "“"),
+            ("&mdash;", "—"), ("&ndash;", "–"), ("&hellip;", "…"),
+            ("&copy;", "©"), ("&reg;", "®"), ("&trade;", "™"), ("&euro;", "€"),
+            ("&auml;", "ä"), ("&ouml;", "ö"), ("&uuml;", "ü"),
+            ("&Auml;", "Ä"), ("&Ouml;", "Ö"), ("&Uuml;", "Ü"), ("&szlig;", "ß")
+        ]
+        for (entity, replacement) in namedEntities {
+            text = text.replacingOccurrences(of: entity, with: replacement)
+        }
+
+        // Decode decimal (`&#8217;`) and hex (`&#x2019;`) numeric HTML entities
+        if let regex = try? NSRegularExpression(pattern: "&#(x[0-9a-fA-F]+|[0-9]+);") {
+            let nsText = text as NSString
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+            if !matches.isEmpty {
+                var mutable = text
+                for match in matches.reversed() {
+                    let fullRange = match.range
+                    let codeStr = nsText.substring(with: match.range(at: 1))
+                    let scalarValue: UInt32? = codeStr.lowercased().hasPrefix("x")
+                        ? UInt32(codeStr.dropFirst(), radix: 16)
+                        : UInt32(codeStr, radix: 10)
+                    if let scalarValue, let scalar = UnicodeScalar(scalarValue),
+                       let swiftRange = Range(fullRange, in: mutable) {
+                        mutable.replaceSubrange(swiftRange, with: String(scalar))
+                    }
+                }
+                text = mutable
+            }
+        }
+
+        // Normalize lines, drop zero-width chars, and strip repetitive enterprise external-mail CAUTION banners
+        let rawLines = text
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .components(separatedBy: .newlines)
+
+        var cleanedLines: [String] = []
+        for rawLine in rawLines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            if lower.hasPrefix("caution: do not click links or open attachments")
+                || lower.hasPrefix("caution: this email originated from outside")
+                || lower == "external email"
+                || lower == "[external]" {
+                continue
+            }
+            // Collapse multiple spaces inside a line
+            let squashed = trimmed.replacingOccurrences(of: "[ \\t]{2,}", with: " ", options: .regularExpression)
+            if squashed.isEmpty {
+                if cleanedLines.last != "" {
+                    cleanedLines.append("")
+                }
+            } else {
+                cleanedLines.append(squashed)
+            }
+        }
+
+        return cleanedLines
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Ephemeral localhost OAuth callback listener — active ONLY during sign-in (0 MB RAM when idle).
+/// Ignores non-`/callback` browser requests (e.g. `/favicon.ico`) and mismatched CSRF states without aborting sign-in.
+private final class LoopbackOAuthServer: @unchecked Sendable {
+    private let expectedState: String
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "ai.singleworkspace.oauth.loopback")
+    private let lock = NSLock()
+    private var codeContinuation: CheckedContinuation<(code: String, state: String), Error>?
+    private var receivedResult: Result<(code: String, state: String), Error>?
+
+    init(expectedState: String) throws {
+        self.expectedState = expectedState
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        self.listener = try NWListener(using: params)
+    }
+
+    func startAndGetPort() async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { cont in
+            let resumed = LockedFlag()
+            listener.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    if resumed.setOnce(), let port = self?.listener.port?.rawValue {
+                        cont.resume(returning: port)
+                    }
+                case .failed(let error):
+                    if resumed.setOnce() {
+                        cont.resume(throwing: error)
+                    }
+                default:
+                    break
+                }
+            }
+            listener.newConnectionHandler = { [weak self] conn in
+                self?.handle(connection: conn)
+            }
+            listener.start(queue: queue)
+        }
+    }
+
+    func waitForCode(expectedState: String, timeoutSeconds: Double) async throws -> (code: String, state: String) {
+        let result: (code: String, state: String) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if let already = receivedResult {
+                    lock.unlock()
+                    cont.resume(with: already)
+                    return
+                }
+                codeContinuation = cont
+                lock.unlock()
+
+                queue.asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+                    self?.complete(.failure(M365MCPError.oauthCancelledOrTimedOut("Timed out waiting for browser callback")))
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.complete(.failure(CancellationError()))
+            self?.stop()
+        }
+        guard result.state == expectedState else {
+            throw M365MCPError.oauthCancelledOrTimedOut("State mismatch on OAuth callback")
+        }
+        return result
+    }
+
+    func stop() {
+        listener.cancel()
+    }
+
+    private func handle(connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
+            guard let self, let data, let requestLine = String(data: data, encoding: .utf8)?.components(separatedBy: "\r\n").first else {
+                connection.cancel()
+                return
+            }
+            let parts = requestLine.split(separator: " ")
+            let method = parts.first.map(String.init) ?? ""
+            let rawPath = parts.count >= 2 ? String(parts[1]) : "/"
+            let comps = URLComponents(string: "http://127.0.0.1\(rawPath)")
+
+            // Ignore non-callback requests such as browser `/favicon.ico` fetches without failing sign-in
+            guard method == "GET", comps?.path == "/callback" else {
+                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(notFound.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
+            let code = comps?.queryItems?.first(where: { $0.name == "code" })?.value
+            let state = comps?.queryItems?.first(where: { $0.name == "state" })?.value
+            let oauthErr = comps?.queryItems?.first(where: { $0.name == "error_description" || $0.name == "error" })?.value
+
+            let html: String
+            var statusLine = "HTTP/1.1 200 OK"
+            if let code, let state {
+                if state == self.expectedState {
+                    html = """
+                    <!doctype html><html><body style="font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;background:#F8F8FA;color:#12182A;margin:0;"><div style="text-align:center;max-width:380px;"><h2 style="font-weight:500;margin-bottom:8px;">Signed in to Copycat</h2><p style="color:#4A5266;font-size:14px;">Your Microsoft Teams &amp; Outlook connection is ready. You can close this tab.</p></div></body></html>
+                    """
+                    self.complete(.success((code, state)))
+                } else {
+                    // Reject stray/CSRF request without poisoning the pending handshake
+                    statusLine = "HTTP/1.1 400 Bad Request"
+                    html = "<!doctype html><html><body style='font-family:-apple-system,sans-serif;padding:40px;'>Invalid OAuth state.</body></html>"
+                }
+            } else {
+                let errMsg = oauthErr ?? "Missing authorization code"
+                let safeErr = errMsg
+                    .replacingOccurrences(of: "&", with: "&amp;")
+                    .replacingOccurrences(of: "<", with: "&lt;")
+                    .replacingOccurrences(of: ">", with: "&gt;")
+                html = "<!doctype html><html><body style='font-family:-apple-system,sans-serif;padding:40px;'>Sign-in failed: \(safeErr)</body></html>"
+                if state == nil || state == self.expectedState {
+                    self.complete(.failure(M365MCPError.oauthCancelledOrTimedOut(errMsg)))
+                } else {
+                    statusLine = "HTTP/1.1 400 Bad Request"
+                }
+            }
+
+            let response = "\(statusLine)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
+    }
+
+    private func complete(_ result: Result<(code: String, state: String), Error>) {
+        lock.lock()
+        let cont = codeContinuation
+        codeContinuation = nil
+        if receivedResult == nil {
+            receivedResult = result
+        }
+        lock.unlock()
+        cont?.resume(with: result)
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func setOnce() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if flag { return false }
+        flag = true
+        return true
+    }
+}

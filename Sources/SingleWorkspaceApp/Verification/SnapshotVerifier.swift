@@ -1,0 +1,515 @@
+import AppKit
+import SingleWorkspaceCore
+import SwiftUI
+
+/// Local-only Retina visual verification harness (`--verify-ui <dir>` or `--verify-ui <dir> --public-demo`).
+/// Uses an isolated in-memory store and NEVER touches user SQLite or sends external messages.
+@MainActor
+enum SnapshotVerifier {
+    static func runIfRequested() {
+        let args = CommandLine.arguments
+        guard let flagIdx = args.firstIndex(of: "--verify-ui"), flagIdx + 1 < args.count else { return }
+        let outDir = URL(fileURLWithPath: args[flagIdx + 1], isDirectory: true)
+        let publicDemo = args.contains("--public-demo")
+        let stressTest = args.contains("--break-ui")
+
+        FontLoader.registerBundledFonts()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
+        Task { @MainActor in
+            try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+            await renderAll(to: outDir, publicDemo: publicDemo, stressTest: stressTest)
+            exit(0)
+        }
+        app.run()
+    }
+
+    private static func renderAll(to outDir: URL, publicDemo: Bool, stressTest: Bool) async {
+        let controller = WorkspaceController(inMemory: true)
+
+        if publicDemo {
+            await populatePublicDemoFixture(controller: controller)
+        } else {
+            await controller.syncOrcaLive(silent: true)
+            if controller.allWorkRows.isEmpty {
+                await populatePublicDemoFixture(controller: controller)
+            }
+        }
+
+        let size = NSSize(width: 1180, height: 740)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.appearance = NSAppearance(named: .aqua)
+
+        let hosting = NSHostingView(rootView: RootShellView(controller: controller, enableLiveServices: false))
+        hosting.frame = NSRect(origin: .zero, size: size)
+        window.contentView = hosting
+
+        func capture(_ filename: String, customSize: NSSize? = nil) async {
+            if let customSize {
+                window.setContentSize(customSize)
+                hosting.frame = NSRect(origin: .zero, size: customSize)
+            } else if hosting.frame.size != size {
+                window.setContentSize(size)
+                hosting.frame = NSRect(origin: .zero, size: size)
+            }
+            hosting.needsLayout = true
+            hosting.layoutSubtreeIfNeeded()
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            hosting.layoutSubtreeIfNeeded()
+
+            autoreleasepool {
+                let bounds = hosting.bounds
+                guard let rep = hosting.bitmapImageRepForCachingDisplay(in: bounds) else { return }
+                hosting.cacheDisplay(in: bounds, to: rep)
+                guard let data = rep.representation(using: .png, properties: [:]) else { return }
+                try? data.write(to: outDir.appendingPathComponent(filename))
+            }
+        }
+
+        // 1. Calm Light Inbox (By Source)
+        controller.showOnboarding = false
+        controller.themeMode = .light
+        controller.destination = .inbox
+        controller.inboxGroupingMode = .bySource
+        controller.activeBucket = .needsYou
+        controller.applyLocalFilter()
+        controller.closeThread()
+        window.appearance = NSAppearance(named: .aqua)
+        await capture("01-inbox-light.png")
+
+        // 2. Dedicated Outlook Split-Pane View (Light)
+        controller.selectOutlookView()
+        if let firstOutlook = controller.rows.first?.id {
+            await controller.openThread(id: firstOutlook)
+        }
+        await capture("02-outlook-split-light.png")
+
+        // 2b. Dedicated Teams Split-Pane View (Light)
+        controller.selectTeamsView()
+        if let firstTeams = controller.rows.first?.id {
+            await controller.openThread(id: firstTeams)
+        }
+        await capture("02b-teams-split-light.png")
+
+        // 3. Agents — By Project (Live Working Agent with Auto-Expanded Cleaned Terminal, Light)
+        controller.destination = .agents
+        controller.orcaViewMode = .agentChats
+        if let first = controller.filteredOrcaSessions.first?.id {
+            controller.selectedOrcaSessionId = first
+            await controller.openThread(id: first)
+            if publicDemo {
+                controller.showRawTerminal = true
+            }
+        }
+        await capture("03-agents-by-project-light.png")
+
+        // 4. Agents — By Project (Dark)
+        controller.themeMode = .dark
+        window.appearance = NSAppearance(named: .darkAqua)
+        await capture("04-agents-by-project-dark.png")
+
+        // 5. Agents — Calm Unified Flow (Light)
+        controller.themeMode = .light
+        window.appearance = NSAppearance(named: .aqua)
+        controller.orcaViewMode = .unifiedFlow
+        await capture("05-agents-unified-light.png")
+
+        // 6. Command Palette (⌘K)
+        controller.destination = .inbox
+        controller.activeBucket = .needsYou
+        controller.applyLocalFilter()
+        controller.closeThread()
+        controller.isPaletteOpen = true
+        controller.paletteQuery = "auth"
+        await controller.updatePaletteSearch()
+        await capture("06-command-palette-light.png")
+        controller.isPaletteOpen = false
+        controller.paletteQuery = ""
+
+        // 7. Connections (Generic OAuth 2.1 MCP + Live Orca + Opt-In Personal Plugins)
+        controller.destination = .connections
+        await capture("07-connections-light.png")
+
+        // 8. First-Run Onboarding Guide
+        controller.showOnboarding = true
+        await capture("08-onboarding-light.png")
+        controller.showOnboarding = false
+
+        // Optional Break-UI + OAuth Sign-In Modal QA Capture
+        if stressTest {
+            controller.destination = .inbox
+            controller.selectInboxRoot()
+            controller.pendingOAuthURL = URL(string: "https://auth.acme.example.com/oauth/authorize?client_id=single-workspace&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback&code_challenge_method=S256")
+            controller.isOAuthModalVisible = true
+            await capture("09-oauth-signin-modal.png")
+            controller.isOAuthModalVisible = false
+            controller.pendingOAuthURL = nil
+
+            if let firstRow = controller.rows.first {
+                controller.openQuickLabelPicker(for: firstRow)
+                await capture("12-quick-label-picker.png")
+                controller.closeQuickLabelPicker()
+            }
+
+            await populateBreakUIFixture(controller: controller)
+            controller.destination = .inbox
+            controller.activeBucket = .needsYou
+            controller.applyLocalFilter()
+            controller.closeThread()
+            await capture("10-break-ui-minwidth-900.png", customSize: NSSize(width: 900, height: 580))
+
+            controller.destination = .agents
+            controller.orcaViewMode = .agentChats
+            controller.setOrcaFilter(.all)
+            if let first = controller.filteredOrcaSessions.first?.id {
+                controller.selectedOrcaSessionId = first
+                await controller.openThread(id: first)
+            }
+            await capture("11-break-ui-agents-minwidth-900.png", customSize: NSSize(width: 900, height: 580))
+        }
+    }
+
+    private static func populatePublicDemoFixture(controller: WorkspaceController) async {
+        let now = Date()
+        controller.orcaRuntimeConnected = true
+        controller.orcaStatusNote = "3 projects · 5 live sessions (1 working)"
+        controller.m365Auth = M365AuthStatus(
+            configuredURL: "https://mcp.acme.example.com/mcp",
+            signedIn: true,
+            userName: "Jordan Lee",
+            userEmail: "jordan@acme.example.com",
+            message: "Signed in as jordan@acme.example.com"
+        )
+        controller.mcpServerURLInput = "https://mcp.acme.example.com/mcp"
+        controller.orcaProjects = [
+            OrcaProjectGroup(id: "r1", name: "api-gateway", path: "~/projects/api-gateway"),
+            OrcaProjectGroup(id: "r2", name: "web-dashboard", path: "~/projects/web-dashboard"),
+            OrcaProjectGroup(id: "r3", name: "mobile-sdk", path: "~/projects/mobile-sdk")
+        ]
+
+        let rows: [ThreadDetail] = [
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "teams-live-demo-1",
+                    source: .teams,
+                    scope: .work,
+                    bucket: .needsYou,
+                    replyState: .needsYourReply,
+                    priority: .high,
+                    isUnread: true,
+                    senderName: "Maya Chen",
+                    channelOrWorkspace: nil,
+                    title: "Can we roll out the OAuth PKCE refresh fix before Friday's release?",
+                    preview: "Can we roll out the OAuth PKCE refresh fix before Friday's release?",
+                    whyBadge: "Direct",
+                    updatedAt: now.addingTimeInterval(-180),
+                    externalId: "19:demo-dm",
+                    recipientType: "people",
+                    recipientTarget: "maya@acme.example.com"
+                ),
+                whereLabel: "Direct chat on Microsoft Teams",
+                messages: [
+                    MessageItem(id: "dm1", threadId: "teams-live-demo-1", authorName: "Maya Chen", isFromUser: false, body: "Hey Jordan — saw the OAuth token refresh branch is green. Can we roll out the OAuth PKCE refresh fix before Friday's release?", timestamp: now.addingTimeInterval(-180))
+                ]
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "outlook-live-demo-1",
+                    source: .outlook,
+                    scope: .work,
+                    bucket: .needsYou,
+                    replyState: .needsYourReply,
+                    priority: .high,
+                    isUnread: true,
+                    senderName: "Alex Rivera",
+                    channelOrWorkspace: nil,
+                    title: "Q4 API latency budget & edge caching sign-off",
+                    preview: "Attached the p99 breakdown across EU-West and US-East. Let me know if the 120ms target works for your team.",
+                    updatedAt: now.addingTimeInterval(-720),
+                    externalId: "mail-demo-1",
+                    recipientType: "mail",
+                    recipientTarget: "alex@acme.example.com"
+                ),
+                whereLabel: "Outlook · alex@acme.example.com",
+                messages: [
+                    MessageItem(id: "om1", threadId: "outlook-live-demo-1", authorName: "Alex Rivera", isFromUser: false, body: "Hi Jordan,\n\nAttached the p99 breakdown across EU-West and US-East after enabling edge caching on the token introspection route.\n\n• EU-West p99 dropped from 215ms → 84ms\n• US-East p99 dropped from 198ms → 91ms\n• Zero cache-key collisions across 1.4M requests\n\nLet me know if the 120ms target works for your team so we can lock Q4 budgets before Friday.\n\nBest,\nAlex", timestamp: now.addingTimeInterval(-720))
+                ]
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "teams-live-demo-mention",
+                    source: .teams,
+                    scope: .work,
+                    bucket: .needsYou,
+                    replyState: .needsYourReply,
+                    priority: .high,
+                    isUnread: true,
+                    senderName: "Sam Patel",
+                    channelOrWorkspace: "Platform Engineering",
+                    title: "Platform Engineering",
+                    preview: "Sam Patel: @Jordan quick sanity check on the SQLite FTS5 migration PR?",
+                    whyBadge: "Mentioned",
+                    updatedAt: now.addingTimeInterval(-1320),
+                    externalId: "19:demo-group",
+                    recipientType: "chat",
+                    recipientTarget: "Platform Engineering"
+                ),
+                whereLabel: "Platform Engineering on Microsoft Teams",
+                messages: [
+                    MessageItem(id: "gm1", threadId: "teams-live-demo-mention", authorName: "Sam Patel", isFromUser: false, body: "@Jordan quick sanity check on the SQLite FTS5 migration PR?", timestamp: now.addingTimeInterval(-1320))
+                ]
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "teams-live-demo-replied",
+                    source: .teams,
+                    scope: .work,
+                    bucket: .inProgress,
+                    replyState: .youReplied,
+                    priority: .low,
+                    isUnread: false,
+                    senderName: "Design Systems",
+                    channelOrWorkspace: "Design Systems",
+                    title: "Design Systems",
+                    preview: "You: Looks clean — ship the 1px hairline border tokens today.",
+                    whyBadge: "You replied",
+                    updatedAt: now.addingTimeInterval(-2400)
+                ),
+                whereLabel: "Design Systems on Microsoft Teams",
+                messages: [
+                    MessageItem(id: "gm2", threadId: "teams-live-demo-replied", authorName: "You", isFromUser: true, body: "Looks clean — ship the 1px hairline border tokens today.", timestamp: now.addingTimeInterval(-2400))
+                ]
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "outlook-live-demo-muted",
+                    source: .outlook,
+                    scope: .work,
+                    bucket: .hidden,
+                    replyState: .automated,
+                    priority: .low,
+                    isUnread: false,
+                    senderName: "GitHub Actions",
+                    channelOrWorkspace: nil,
+                    title: "[PR build succeeded] api-gateway #418",
+                    preview: "All 142 unit and contract checks passed in 1m 14s.",
+                    hiddenReason: "CI / DevOps",
+                    updatedAt: now.addingTimeInterval(-3100)
+                ),
+                whereLabel: "Outlook · notifications@github.com",
+                messages: []
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "orca-pane-demo-1",
+                    source: .orca,
+                    scope: .work,
+                    bucket: .inProgress,
+                    replyState: .working,
+                    priority: .high,
+                    isUnread: false,
+                    senderName: "Antigravity",
+                    channelOrWorkspace: "api-gateway",
+                    projectName: "api-gateway",
+                    title: "OAuth 2.1 PKCE token refresh",
+                    preview: "Running swift test — validating RFC 8414 discovery & token refresh edge cases",
+                    whyBadge: "Working",
+                    agentHarness: .antigravity,
+                    agentState: .working,
+                    updatedAt: now.addingTimeInterval(-25),
+                    orcaWorkspaceId: "ws-api",
+                    orcaTerminalId: "term_demo_1",
+                    branchName: "feat/oauth-pkce-refresh",
+                    toolActivity: "run_command: swift test --filter OAuthRefreshTests"
+                ),
+                whereLabel: "api-gateway · feat/oauth-pkce-refresh · Antigravity",
+                messages: [
+                    MessageItem(id: "oa1", threadId: "orca-pane-demo-1", authorName: "You", isFromUser: true, body: "Add RFC 8414 dynamic OAuth discovery and automatic refresh on HTTP 401 with zero token loss.", timestamp: now.addingTimeInterval(-240))
+                ],
+                rawTerminalTail: """
+                Building for debugging...
+                [4/4] Linking GatewayTests
+                Test run started.
+                ✔ Test "RFC 9728 protected resource discovery" passed after 0.002s
+                ✔ Test "RFC 8414 authorization server metadata" passed after 0.001s
+                ✔ Test "Concurrent 401 refresh deduplication" passed after 0.018s
+                Running integration smoke check against local loopback server...
+                """
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "orca-pane-demo-2",
+                    source: .orca,
+                    scope: .work,
+                    bucket: .needsYou,
+                    replyState: .needsYourReply,
+                    priority: .medium,
+                    isUnread: true,
+                    senderName: "Claude",
+                    channelOrWorkspace: "api-gateway",
+                    projectName: "api-gateway",
+                    title: "Rate limiter sliding window",
+                    preview: "Switched Redis ZSET window to Lua atomic script (0.4ms p99). Want me to open the PR?",
+                    whyBadge: "Needs reply",
+                    agentHarness: .claude,
+                    agentState: .waiting,
+                    updatedAt: now.addingTimeInterval(-420),
+                    orcaWorkspaceId: "ws-api",
+                    orcaTerminalId: "term_demo_2",
+                    branchName: "fix/rate-limit-lua"
+                ),
+                whereLabel: "api-gateway · fix/rate-limit-lua · Claude",
+                messages: [
+                    MessageItem(id: "oa2", threadId: "orca-pane-demo-2", authorName: "Claude", isFromUser: false, isFromAgent: true, agentHarness: .claude, body: "Switched the Redis sliding window to an atomic Lua script. Benchmarks dropped p99 from 4.8ms to 0.4ms with 0 race failures across 50k concurrent requests. Want me to open the PR?", timestamp: now.addingTimeInterval(-420))
+                ]
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "orca-pane-demo-3",
+                    source: .orca,
+                    scope: .work,
+                    bucket: .needsYou,
+                    replyState: .needsYourReply,
+                    priority: .medium,
+                    isUnread: false,
+                    senderName: "Codex",
+                    channelOrWorkspace: "web-dashboard",
+                    projectName: "web-dashboard",
+                    title: "Dark mode contrast audit",
+                    preview: "Updated subtle text tokens to WCAG AA 4.6:1 across light and dark palettes. Ready to merge?",
+                    whyBadge: "Needs reply",
+                    agentHarness: .codex,
+                    agentState: .waiting,
+                    updatedAt: now.addingTimeInterval(-1400),
+                    orcaWorkspaceId: "ws-web",
+                    orcaTerminalId: "term_demo_3",
+                    branchName: "polish/dark-contrast"
+                ),
+                whereLabel: "web-dashboard · polish/dark-contrast · Codex",
+                messages: [
+                    MessageItem(id: "oa3", threadId: "orca-pane-demo-3", authorName: "Codex", isFromUser: false, isFromAgent: true, agentHarness: .codex, body: "Updated subtle text tokens to WCAG AA 4.6:1 across light and dark palettes. All visual diffs verified cleanly. Ready to merge?", timestamp: now.addingTimeInterval(-1400))
+                ]
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "orca-pane-demo-4",
+                    source: .orca,
+                    scope: .work,
+                    bucket: .closed,
+                    replyState: .none,
+                    priority: .low,
+                    isUnread: false,
+                    senderName: "Claude",
+                    channelOrWorkspace: "mobile-sdk",
+                    projectName: "mobile-sdk",
+                    title: "Swift 6 strict concurrency cleanup",
+                    preview: "All Sendable warnings resolved across 14 files.",
+                    agentHarness: .claude,
+                    agentState: .done,
+                    updatedAt: now.addingTimeInterval(-3600),
+                    orcaWorkspaceId: "ws-mob",
+                    orcaTerminalId: "term_demo_4",
+                    branchName: "main"
+                ),
+                whereLabel: "mobile-sdk · main · Claude",
+                messages: [
+                    MessageItem(id: "oa4", threadId: "orca-pane-demo-4", authorName: "Claude", isFromUser: false, isFromAgent: true, agentHarness: .claude, body: "All Sendable warnings resolved across 14 files. Build and test suite are green.", timestamp: now.addingTimeInterval(-3600))
+                ]
+            )
+        ]
+
+        let launchFolder = InboxFolder(id: "folder-demo-launch", name: "Q4 Launch", colorName: "orange", sortOrder: 0)
+        let leadershipFolder = InboxFolder(id: "folder-demo-lead", name: "Architecture", colorName: "blue", sortOrder: 1)
+        try? await controller.database.saveFolder(launchFolder)
+        try? await controller.database.saveFolder(leadershipFolder)
+
+        try? await controller.database.upsertThreads(rows, preserveUserBucket: false, pruneSource: nil)
+        try? await controller.database.assignFolder(threadId: "teams-live-demo-1", folderId: launchFolder.id)
+        try? await controller.database.assignFolder(threadId: "outlook-live-demo-1", folderId: leadershipFolder.id)
+        try? await controller.database.setStarred(threadId: "teams-live-demo-1", isStarred: true)
+        await controller.reloadAll()
+    }
+
+    /// Stress fixture for `break-ui` verification: long German compound names, huge counts, 12+ agents across projects, long unbreakable branch names.
+    private static func populateBreakUIFixture(controller: WorkspaceController) async {
+        let now = Date()
+        var stressRows: [ThreadDetail] = [
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "teams-live-stress-1",
+                    source: .teams,
+                    scope: .work,
+                    bucket: .needsYou,
+                    replyState: .needsYourReply,
+                    priority: .urgent,
+                    isUnread: true,
+                    senderName: "Maximilian-Christopher Freiherr von Donau-Dampfschifffahrtsgesellschaft",
+                    channelOrWorkspace: "Ultra-Long-Channel-Name-With-Zero-Break-Spaces-2026",
+                    title: "Superlongunbreakableidentifier_without_any_spaces_or_hyphens_whatsoever_testing_horizontal_overflow_resilience",
+                    preview: "Testing emoji 🚀🔥 and Japanese 日本語テキスト plus unbreakable email very.long.engineering.distribution.list@subdomain.enterprise.example.com",
+                    whyBadge: "Mentioned",
+                    updatedAt: now.addingTimeInterval(-60)
+                ),
+                whereLabel: "Stress test channel",
+                messages: []
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "outlook-live-stress-2",
+                    source: .outlook,
+                    scope: .work,
+                    bucket: .needsYou,
+                    replyState: .needsYourReply,
+                    priority: .medium,
+                    isUnread: false,
+                    senderName: "A",
+                    channelOrWorkspace: nil,
+                    title: "X",
+                    preview: "",
+                    updatedAt: now.addingTimeInterval(-120)
+                ),
+                whereLabel: "Outlook · a@example.com",
+                messages: []
+            )
+        ]
+
+        for idx in 1...12 {
+            let proj = idx <= 4 ? "enterprise-monorepo-platform-core" : (idx <= 8 ? "data-pipeline-orchestrator" : "quiet-legacy-service")
+            stressRows.append(ThreadDetail(
+                summary: InboxRowSummary(
+                    id: "orca-pane-stress-\(idx)",
+                    source: .orca,
+                    scope: .work,
+                    bucket: idx <= 2 ? .inProgress : (idx <= 4 ? .needsYou : .closed),
+                    replyState: idx <= 2 ? .working : (idx <= 4 ? .needsYourReply : .none),
+                    priority: .medium,
+                    isUnread: idx == 3,
+                    senderName: idx % 2 == 0 ? "Claude" : "Antigravity",
+                    channelOrWorkspace: proj,
+                    projectName: proj,
+                    title: "Session \(idx) — Refactoring distributed event queue backpressure handler across workers",
+                    preview: "Inspecting worker pool metrics and verifying zero dropped frames under burst load.",
+                    agentHarness: idx % 2 == 0 ? .claude : .antigravity,
+                    agentState: idx <= 2 ? .working : (idx <= 4 ? .waiting : .done),
+                    updatedAt: now.addingTimeInterval(Double(-idx * 300)),
+                    orcaWorkspaceId: "ws-\(idx)",
+                    orcaTerminalId: "term_\(idx)",
+                    branchName: "feat/very-long-feature-branch-name-for-overflow-testing-\(idx)"
+                ),
+                whereLabel: "\(proj) · feat/very-long-branch · Agent",
+                messages: []
+            ))
+        }
+
+        try? await controller.database.upsertThreads(stressRows, preserveUserBucket: false, pruneSource: nil)
+        await controller.reloadAll()
+    }
+}

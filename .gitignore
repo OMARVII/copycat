@@ -1,0 +1,45 @@
+# Build outputs (SwiftPM, macOS bundle & release archives)
+.build/
+.swiftpm/
+Copycat.app/
+SingleWorkspace.app/
+release/
+*.dmg
+*.zip
+node_modules/
+dist/
+build/
+.vite/
+
+# Local agent skill bundles & editor configs (keep repo lean)
+.agents/
+.claude/
+skills-lock.json
+
+# Local secrets & runtime DBs
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# macOS
+.DS_Store
+
+# Impeccable ephemeral outputs (keep shared design specs tracked)
+**/.impeccable/config.local.json
+**/.impeccable/hook.cache.json
+**/.impeccable/hook.pending.json
+**/.impeccable/*.png
+**/.impeccable/review/
+**/.impeccable/questions/
+**/.impeccable/live/server.json
+**/.impeccable/live/sessions/
+**/.impeccable/live/previews/
+**/.impeccable/live/annotations/
+**/.impeccable/live/cache/
+**/.impeccable/live/*.png

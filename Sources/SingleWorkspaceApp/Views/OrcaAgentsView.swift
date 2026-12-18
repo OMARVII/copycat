@@ -1,0 +1,472 @@
+import SingleWorkspaceCore
+import SwiftUI
+
+/// Calm, Orca-faithful Agents workspace:
+/// - Default (`By Project`): Grouped like Orca (`Project → Agent Sessions`) on a clean 268pt left rail + calm chat pane.
+/// - Alternate (`Unified Flow`, ⌘⇧O): Quiet chronological feed across active sessions with minimal target-locked reply bar.
+struct OrcaAgentsView: View {
+    @Bindable var controller: WorkspaceController
+    @Environment(\.dream) private var p
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topBar
+            if !controller.orcaRuntimeConnected && controller.orcaSessions.isEmpty {
+                orcaOfflineState
+            } else if controller.orcaViewMode == .agentChats {
+                projectGroupedSplitView
+            } else {
+                calmUnifiedFlowView
+            }
+        }
+        .background(p.appBg)
+        .task(id: controller.selectedOrcaSessionId) {
+            if controller.orcaViewMode == .agentChats, let id = controller.selectedOrcaSessionId {
+                await controller.openThread(id: id)
+            }
+        }
+        .onChange(of: controller.orcaViewMode) { _, mode in
+            if mode == .agentChats, let id = controller.selectedOrcaSessionId ?? controller.filteredOrcaSessions.first?.id {
+                controller.selectedOrcaSessionId = id
+                Task { await controller.openThread(id: id) }
+            }
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            Text("Agents")
+                .font(DreamFont.sans(16, weight: .medium))
+                .tracking(-0.2)
+                .foregroundStyle(p.text)
+
+            // Calm filter tabs (`Active` default so dozens of historical tabs never overwhelm)
+            HStack(spacing: 2) {
+                ForEach(OrcaAgentFilter.allCases) { filter in
+                    let active = controller.orcaAgentFilter == filter
+                    Button {
+                        controller.setOrcaFilter(filter)
+                    } label: {
+                        Text(filter.label)
+                            .font(DreamFont.sans(12, weight: active ? .medium : .regular))
+                            .foregroundStyle(active ? p.text : p.faint)
+                            .padding(.horizontal, 9)
+                            .frame(height: 24)
+                            .background(active ? p.washStrong : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.leading, 8)
+
+            Spacer()
+
+            // Quiet Dual-View Switcher (By Project vs Unified Flow)
+            HStack(spacing: 2) {
+                modeSegment(.agentChats, icon: "folder")
+                modeSegment(.unifiedFlow, icon: "text.alignleft")
+            }
+            .padding(2)
+            .background(p.wash)
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            Button {
+                Task { await controller.syncOrcaLive(silent: false) }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(p.faint)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Refresh Orca projects & sessions")
+        }
+        .frame(height: 52)
+        .padding(.horizontal, 20)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(p.line).frame(height: 1)
+        }
+    }
+
+    private func modeSegment(_ mode: OrcaViewMode, icon: String) -> some View {
+        let active = controller.orcaViewMode == mode
+        return Button {
+            withAnimation(DreamMotion.snappy) {
+                controller.orcaViewMode = mode
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5))
+                Text(mode.label)
+                    .font(DreamFont.sans(12, weight: active ? .medium : .regular))
+            }
+            .foregroundStyle(active ? p.text : p.dim)
+            .padding(.horizontal, 10)
+            .frame(height: 23)
+            .background(active ? p.appRaised : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var orcaOfflineState: some View {
+        VStack(spacing: 10) {
+            Text("Orca is not running")
+                .font(DreamFont.sans(15, weight: .medium))
+                .foregroundStyle(p.text)
+            Text(controller.orcaStatusNote)
+                .font(DreamFont.sans(13))
+                .foregroundStyle(p.faint)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+            Button("Refresh Orca") {
+                Task { await controller.syncOrcaLive(silent: false) }
+            }
+            .font(DreamFont.sans(12.5, weight: .medium))
+            .foregroundStyle(p.text)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(p.wash)
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .buttonStyle(.plain)
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Mode A: By Project (Exact Orca Sidebar Grouping)
+
+    private var projectGroupedSplitView: some View {
+        HStack(spacing: 0) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    let groups = controller.groupedOrcaProjects
+                    if groups.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("No matching sessions")
+                                .font(DreamFont.sans(12.5, weight: .medium))
+                                .foregroundStyle(p.dim)
+                            if controller.orcaAgentFilter != .all && !controller.orcaSessions.isEmpty {
+                                Button("Show all \(controller.orcaSessions.count) sessions") {
+                                    controller.setOrcaFilter(.all)
+                                }
+                                .font(DreamFont.sans(12))
+                                .foregroundStyle(p.accentText)
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 18)
+                    } else {
+                        ForEach(groups) { group in
+                            projectSection(group)
+                        }
+                    }
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 8)
+            }
+            .frame(width: 268)
+            .background(p.appSurface.opacity(0.6))
+            .overlay(alignment: .trailing) {
+                Rectangle().fill(p.line).frame(width: 1)
+            }
+
+            if let active = controller.activeThread, active.summary.source == .orca {
+                ThreadDetailView(controller: controller, thread: active, embeddedInSplit: true)
+            } else {
+                VStack(spacing: 6) {
+                    Text("Select a session")
+                        .font(DreamFont.sans(14.5, weight: .medium))
+                        .foregroundStyle(p.dim)
+                    Text("Use J / K or click any Orca agent tab on the left.")
+                        .font(DreamFont.sans(12.5))
+                        .foregroundStyle(p.faint)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private func projectSection(_ group: GroupedOrcaProject) -> some View {
+        let collapsed = controller.collapsedProjectNames.contains(group.name)
+        return VStack(alignment: .leading, spacing: 1) {
+            Button {
+                controller.toggleProjectCollapsed(group.name)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(p.faint)
+                        .frame(width: 10)
+                    Text(group.name)
+                        .font(DreamFont.sans(12, weight: .medium))
+                        .foregroundStyle(p.dim)
+                        .lineLimit(1)
+                    Spacer()
+                    if group.workingCount > 0 || group.needsReplyCount > 0 {
+                        Circle()
+                            .fill(p.accent)
+                            .frame(width: 5.5, height: 5.5)
+                    }
+                    Text("\(group.sessions.count)")
+                        .font(DreamFont.sans(11))
+                        .monospacedDigit()
+                        .foregroundStyle(p.faint)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 6)
+
+            if !collapsed {
+                ForEach(group.sessions) { session in
+                    let selected = controller.selectedOrcaSessionId == session.id
+                    Button {
+                        controller.selectedOrcaSessionId = session.id
+                    } label: {
+                        HStack(alignment: .center, spacing: 8) {
+                            StatusGlyph(state: session.agentState ?? .done, size: 8.5)
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(session.title)
+                                    .font(DreamFont.sans(12.5, weight: selected ? .medium : .regular))
+                                    .foregroundStyle(selected ? p.text : p.dim)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                HStack(spacing: 5) {
+                                    Text(session.senderName)
+                                        .font(DreamFont.sans(11))
+                                        .foregroundStyle(p.faint)
+                                    if let branch = session.branchName, branch != "main" {
+                                        Text("· \(branch)")
+                                            .font(DreamFont.sans(11))
+                                            .foregroundStyle(p.faint)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            Text(RelativeTimeFormatter.shortAge(from: session.updatedAt))
+                                .font(DreamFont.sans(11))
+                                .monospacedDigit()
+                                .foregroundStyle(p.faint)
+                        }
+                        .padding(.leading, 18)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 6)
+                        .background(selected ? p.sidebarActive : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: - Mode B: Calm Unified Flow (Quiet, Hairline-Separated Stream — Zero Card Clutter)
+
+    private var selectedTargetSession: InboxRowSummary? {
+        let pool = controller.filteredOrcaSessions
+        return pool.first(where: { $0.id == controller.unifiedReplyTargetId }) ?? pool.first
+    }
+
+    private var calmUnifiedFlowView: some View {
+        ZStack(alignment: .bottom) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(controller.filteredOrcaSessions) { session in
+                        let targeted = session.id == selectedTargetSession?.id
+                        UnifiedAgentRow(
+                            session: session,
+                            isTargeted: targeted,
+                            onTarget: { controller.unifiedReplyTargetId = session.id },
+                            onOpenProjectView: {
+                                controller.selectedOrcaSessionId = session.id
+                                controller.orcaViewMode = .agentChats
+                            },
+                            onOpenInOrca: {
+                                Task { await controller.openInOrca(terminalHandle: session.orcaTerminalId) }
+                            }
+                        )
+                    }
+                }
+                .frame(maxWidth: 740, alignment: .leading)
+                .padding(.horizontal, 36)
+                .padding(.top, 10)
+                .padding(.bottom, 128)
+                .frame(maxWidth: .infinity)
+            }
+
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [p.appBg.opacity(0), p.appBg],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 18)
+                .allowsHitTesting(false)
+
+                calmUnifiedComposer
+                    .frame(maxWidth: 740)
+                    .padding(.horizontal, 36)
+                    .padding(.bottom, 14)
+                    .frame(maxWidth: .infinity)
+                    .background(p.appBg)
+            }
+        }
+    }
+
+    private var calmUnifiedComposer: some View {
+        VStack(spacing: 0) {
+            if let target = selectedTargetSession {
+                HStack(spacing: 8) {
+                    Text("To")
+                        .font(DreamFont.sans(11.5))
+                        .foregroundStyle(p.faint)
+
+                    Menu {
+                        ForEach(controller.filteredOrcaSessions) { s in
+                            Button("\(s.projectName ?? "Orca") · \(s.title)") {
+                                controller.unifiedReplyTargetId = s.id
+                            }
+                        }
+                    } label: {
+                        Text("\(target.projectName ?? "Orca") · \(target.title)")
+                            .font(DreamFont.sans(12, weight: .medium))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(p.wash)
+                            .clipShape(Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 9)
+                .padding(.bottom, 4)
+            }
+
+            HStack(spacing: 10) {
+                TextField(
+                    "Reply to \(selectedTargetSession?.title ?? "agent")…",
+                    text: $controller.unifiedComposerText
+                )
+                .textFieldStyle(.plain)
+                .font(DreamFont.sans(13.5))
+                .foregroundStyle(p.text)
+                .onSubmit {
+                    if let id = selectedTargetSession?.id {
+                        Task { await controller.sendAgentReply(threadId: id, text: controller.unifiedComposerText) }
+                    }
+                }
+
+                Button {
+                    if let id = selectedTargetSession?.id {
+                        Task { await controller.sendAgentReply(threadId: id, text: controller.unifiedComposerText) }
+                    }
+                } label: {
+                    Text("Send ⌘↵")
+                        .font(DreamFont.sans(12, weight: .medium))
+                        .foregroundStyle(p.primaryButtonFg)
+                        .padding(.horizontal, 11)
+                        .frame(height: 27)
+                        .background(p.primaryButtonBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.unifiedComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+        }
+        .background(p.appSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(p.lineStrong, lineWidth: 1))
+    }
+}
+
+private struct UnifiedAgentRow: View {
+    let session: InboxRowSummary
+    let isTargeted: Bool
+    let onTarget: () -> Void
+    let onOpenProjectView: () -> Void
+    let onOpenInOrca: () -> Void
+
+    @Environment(\.dream) private var p
+    @State private var hovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                StatusGlyph(state: session.agentState ?? .done, size: 9)
+
+                Text(session.projectName ?? "Orca")
+                    .font(DreamFont.sans(12, weight: .medium))
+                    .foregroundStyle(p.dim)
+
+                Text("/")
+                    .font(DreamFont.sans(12))
+                    .foregroundStyle(p.faint)
+
+                Text(session.title)
+                    .font(DreamFont.sans(13, weight: .medium))
+                    .foregroundStyle(p.text)
+                    .lineLimit(1)
+
+                Spacer()
+
+                if hovered {
+                    Button("Open", action: onOpenProjectView)
+                        .font(DreamFont.sans(11.5))
+                        .foregroundStyle(p.dim)
+                        .buttonStyle(.plain)
+                    Button("Orca ↗", action: onOpenInOrca)
+                        .font(DreamFont.sans(11.5))
+                        .foregroundStyle(p.dim)
+                        .buttonStyle(.plain)
+                } else {
+                    Text(session.senderName)
+                        .font(DreamFont.sans(11.5))
+                        .foregroundStyle(p.faint)
+                }
+
+                Text(RelativeTimeFormatter.shortAge(from: session.updatedAt))
+                    .font(DreamFont.sans(11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(p.faint)
+            }
+
+            Text(session.preview)
+                .font(DreamFont.sans(13))
+                .lineSpacing(3)
+                .foregroundStyle(p.dim)
+                .lineLimit(2)
+                .padding(.leading, 17)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(isTargeted ? p.rowSelected : (hovered ? p.rowHover : Color.clear))
+        .overlay(alignment: .leading) {
+            if isTargeted {
+                Rectangle().fill(p.accent).frame(width: 2)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(p.lineSubtle).frame(height: 1)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTarget)
+        .onHover { hovered = $0 }
+    }
+}

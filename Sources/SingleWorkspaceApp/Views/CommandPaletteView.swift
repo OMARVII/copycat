@@ -1,0 +1,289 @@
+import SingleWorkspaceCore
+import SwiftUI
+
+struct PaletteCommand: Identifiable {
+    let id: String
+    let label: String
+    let hotkey: String
+    let run: @MainActor () -> Void
+}
+
+/// Calm 520pt floating ⌘K Command Palette backed by SQLite FTS5 search.
+struct CommandPaletteView: View {
+    @Bindable var controller: WorkspaceController
+    @Environment(\.dream) private var p
+    @FocusState private var queryFocused: Bool
+
+    private var commands: [PaletteCommand] {
+        let all: [PaletteCommand] = [
+            PaletteCommand(id: "cmd-inbox", label: "Go to All Inbox", hotkey: "⌘1") {
+                controller.closePalette()
+                controller.selectInboxRoot()
+            },
+            PaletteCommand(id: "cmd-teams", label: "Go to Microsoft Teams", hotkey: "⌘2") {
+                controller.closePalette()
+                controller.selectTeamsView()
+            },
+            PaletteCommand(id: "cmd-outlook", label: "Go to Microsoft Outlook", hotkey: "⌘3") {
+                controller.closePalette()
+                controller.selectOutlookView()
+            },
+            PaletteCommand(id: "cmd-agents", label: "Go to Agents (grouped by project)", hotkey: "⌘4") {
+                controller.closePalette()
+                controller.showOnboarding = false
+                controller.destination = .agents
+            },
+            PaletteCommand(id: "cmd-connections", label: "Manage Connections", hotkey: "⌘5") {
+                controller.closePalette()
+                controller.showOnboarding = false
+                controller.destination = .connections
+            },
+            PaletteCommand(id: "cmd-quick-label", label: "Quick label selected conversation…", hotkey: "F") {
+                controller.closePalette()
+                controller.openQuickLabelPicker()
+            },
+            PaletteCommand(id: "cmd-new-folder", label: "New Label / Folder…", hotkey: "⌘⇧N") {
+                controller.closePalette()
+                controller.sidebarCollapsed = false
+                controller.foldersSectionExpanded = true
+                controller.isCreatingFolderInline = true
+                controller.newFolderNameInput = ""
+            },
+            PaletteCommand(id: "cmd-starred", label: "Go to Starred", hotkey: "") {
+                controller.closePalette()
+                controller.selectStarred()
+            },
+            PaletteCommand(id: "cmd-group-toggle", label: "Toggle Inbox Grouping (\(controller.inboxGroupingMode == .bySource ? "Timeline" : "By Source"))", hotkey: "") {
+                controller.closePalette()
+                controller.selectInboxRoot()
+                controller.inboxGroupingMode = (controller.inboxGroupingMode == .bySource) ? .chronological : .bySource
+            },
+            PaletteCommand(id: "cmd-orca-mode", label: "Switch Agent view (\(controller.orcaViewMode == .agentChats ? "Unified Flow" : "By Project"))", hotkey: "⌘⇧O") {
+                controller.closePalette()
+                controller.showOnboarding = false
+                controller.destination = .agents
+                controller.toggleOrcaViewMode()
+            },
+            PaletteCommand(id: "cmd-sync", label: "Sync Orca, Teams & Outlook", hotkey: "⌘⇧R") {
+                controller.closePalette()
+                Task { await controller.syncAllNow() }
+            },
+            PaletteCommand(id: "cmd-star", label: "Star / Unstar selected", hotkey: "S") {
+                controller.closePalette()
+                Task { await controller.toggleStar() }
+            },
+            PaletteCommand(id: "cmd-done", label: "Mark done", hotkey: "E") {
+                controller.closePalette()
+                Task { await controller.markDone() }
+            },
+            PaletteCommand(id: "cmd-undo", label: "Undo", hotkey: "Z") {
+                controller.closePalette()
+                Task { await controller.undoLastAction() }
+            },
+            PaletteCommand(id: "cmd-shortcuts", label: "Keyboard shortcuts", hotkey: "?") {
+                controller.closePalette()
+                controller.showShortcutsOverlay = true
+            },
+            PaletteCommand(id: "cmd-theme", label: "Toggle Light / Dark theme", hotkey: "⌘⇧D") {
+                controller.closePalette()
+                controller.toggleTheme()
+            },
+            PaletteCommand(id: "cmd-settings", label: "Settings", hotkey: "⌘,") {
+                controller.closePalette()
+                controller.showOnboarding = false
+                controller.destination = .settings
+            }
+        ] + controller.folders.map { folder in
+            PaletteCommand(id: "cmd-folder-\(folder.id)", label: "Label: \(folder.name)", hotkey: "") {
+                controller.closePalette()
+                controller.selectFolder(folder.id)
+            }
+        }
+        let q = controller.paletteQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.label.lowercased().contains(q) }
+    }
+
+    private var visibleThreadHits: [InboxRowSummary] {
+        controller.paletteQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : controller.paletteResults
+    }
+
+    private var totalSelectableCount: Int {
+        visibleThreadHits.count + commands.count
+    }
+
+    private var clampedSelectionIndex: Int {
+        guard totalSelectableCount > 0 else { return 0 }
+        return max(0, min(totalSelectableCount - 1, controller.paletteSelectionIndex))
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(p.isDark ? 0.42 : 0.14)
+                .ignoresSafeArea()
+                .onTapGesture { controller.closePalette() }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14.5))
+                        .foregroundStyle(p.faint)
+
+                    TextField("Search conversations, projects, or commands…", text: $controller.paletteQuery)
+                        .textFieldStyle(.plain)
+                        .font(DreamFont.sans(15))
+                        .foregroundStyle(p.text)
+                        .focused($queryFocused)
+                        .onChange(of: controller.paletteQuery) { _, _ in
+                            Task { await controller.updatePaletteSearch() }
+                        }
+                        .onSubmit { executeSelected() }
+
+                    KeycapBadge(key: "ESC")
+                }
+                .padding(.horizontal, 18)
+                .frame(height: 52)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(p.line).frame(height: 1)
+                }
+
+                if visibleThreadHits.isEmpty && commands.isEmpty {
+                    Text("No matching conversations or commands")
+                        .font(DreamFont.sans(13))
+                        .foregroundStyle(p.faint)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                } else {
+                    let estimatedHeight = CGFloat(visibleThreadHits.count * 38 + commands.count * 38)
+                        + CGFloat((!visibleThreadHits.isEmpty ? 28 : 0) + (!visibleThreadHits.isEmpty && !commands.isEmpty ? 28 : 0) + 14)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if !visibleThreadHits.isEmpty {
+                                sectionLabel("CONVERSATIONS")
+                                ForEach(Array(visibleThreadHits.enumerated()), id: \.element.id) { idx, row in
+                                    let selected = idx == clampedSelectionIndex
+                                    Button {
+                                        openHit(row)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            SourceTile(source: row.source, harness: row.agentHarness, size: 18)
+                                            Text(row.title)
+                                                .font(DreamFont.sans(13.5, weight: selected ? .medium : .regular))
+                                                .foregroundStyle(p.text)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(row.projectName ?? row.channelOrWorkspace ?? row.senderName)
+                                                .font(DreamFont.sans(12))
+                                                .foregroundStyle(p.faint)
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 18)
+                                        .frame(height: 38)
+                                        .background(selected ? p.wash : Color.clear)
+                                        .overlay(alignment: .leading) {
+                                            if selected { Rectangle().fill(p.accent).frame(width: 2) }
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            if !commands.isEmpty {
+                                if !visibleThreadHits.isEmpty {
+                                    sectionLabel("COMMANDS")
+                                }
+                                ForEach(Array(commands.enumerated()), id: \.element.id) { idx, cmd in
+                                    let combinedIndex = visibleThreadHits.count + idx
+                                    let selected = combinedIndex == clampedSelectionIndex
+                                    Button(action: cmd.run) {
+                                        HStack(spacing: 14) {
+                                            Text("›")
+                                                .font(DreamFont.sans(14, weight: .medium))
+                                                .foregroundStyle(selected ? p.accent : p.faint)
+                                                .frame(width: 12)
+                                            Text(cmd.label)
+                                                .font(DreamFont.sans(13.5, weight: selected ? .medium : .regular))
+                                                .foregroundStyle(p.text)
+                                            Spacer()
+                                            if !cmd.hotkey.isEmpty {
+                                                KeycapBadge(key: cmd.hotkey)
+                                            }
+                                        }
+                                        .padding(.horizontal, 18)
+                                        .frame(height: 38)
+                                        .background(selected ? p.wash : Color.clear)
+                                        .overlay(alignment: .leading) {
+                                            if selected { Rectangle().fill(p.accent).frame(width: 2) }
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 6)
+                    }
+                    .frame(height: min(318, estimatedHeight))
+                }
+
+                HStack(spacing: 18) {
+                    HStack(spacing: 5) {
+                        Text("↑ ↓").foregroundStyle(p.dim)
+                        Text("Move").foregroundStyle(p.faint)
+                    }
+                    HStack(spacing: 5) {
+                        Text("↵").foregroundStyle(p.dim)
+                        Text("Open").foregroundStyle(p.faint)
+                    }
+                    Spacer()
+                }
+                .font(DreamFont.sans(11.5))
+                .padding(.horizontal, 18)
+                .frame(height: 32)
+                .overlay(alignment: .top) {
+                    Rectangle().fill(p.line).frame(height: 1)
+                }
+            }
+            .frame(width: 520)
+            .background(p.appRaised)
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(p.lineStrong, lineWidth: 1))
+            .shadow(color: p.paletteShadow.opacity(0.6), radius: 24, x: 0, y: 12)
+            .padding(.top, 64)
+        }
+        .onAppear { queryFocused = true }
+    }
+
+    private func sectionLabel(_ title: String) -> some View {
+        Text(title)
+            .font(DreamFont.mono(9.5))
+            .tracking(0.8)
+            .foregroundStyle(p.faint)
+            .padding(.horizontal, 18)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+    }
+
+    private func openHit(_ row: InboxRowSummary) {
+        controller.closePalette()
+        controller.showOnboarding = false
+        if row.source == .orca {
+            controller.destination = .agents
+            controller.orcaViewMode = .agentChats
+            controller.selectedOrcaSessionId = row.id
+        } else {
+            controller.destination = .inbox
+        }
+        Task { await controller.openThread(id: row.id) }
+    }
+
+    private func executeSelected() {
+        let idx = clampedSelectionIndex
+        if idx < visibleThreadHits.count {
+            openHit(visibleThreadHits[idx])
+        } else if let cmd = commands[safe: idx - visibleThreadHits.count] {
+            cmd.run()
+        }
+    }
+}
