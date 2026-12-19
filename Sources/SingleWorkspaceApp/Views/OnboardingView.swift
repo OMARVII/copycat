@@ -74,7 +74,7 @@ struct OnboardingView: View {
                 stepCard(
                     number: "2",
                     title: "Teams & Outlook (Auto-Detected MCP)",
-                    subtitle: "Automatically finds your existing MCP server from Claude Code, Cursor, Codex, or Antigravity — or paste any URL."
+                    subtitle: "Automatically finds your existing MCP server from Claude Code, Claude Desktop, Cursor, Codex, or Antigravity — or paste any URL."
                 ) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
@@ -132,9 +132,9 @@ struct OnboardingView: View {
                     subtitle: "Zero Electron, zero cloud proxy, and strict human-in-the-loop safety."
                 ) {
                     VStack(alignment: .leading, spacing: 8) {
-                        guaranteeRow("lock.shield", "Zero auto-send: every Teams, Outlook, or agent reply requires your click or ⌘↵ (with 5s Undo).")
+                        guaranteeRow("lock.shield", "Zero auto-send: every Teams, Outlook, or agent reply requires your click or ⌘↵ (with a 5s Undo grace window on Teams & Outlook).")
                         guaranteeRow("internaldrive", "Local-first SQLite WAL + FTS5 index stored strictly on your Mac for instant ⌘K search.")
-                        guaranteeRow("keyboard", "Navigate anywhere with J/K, ⌘K search, ⌘⇧O agent view, E done, L mute, and Z undo.")
+                        guaranteeRow("keyboard", "Navigate anywhere with J / K, ⌘K search, ⌘⇧O agent view, E done, L mute, and Z undo.")
                     }
                 }
 

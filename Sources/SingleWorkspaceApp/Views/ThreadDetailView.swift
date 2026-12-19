@@ -11,6 +11,7 @@ struct ThreadDetailView: View {
     var embeddedInSplit: Bool = false
     @Environment(\.dream) private var p
     @FocusState private var composerFocused: Bool
+    @FocusState private var worktreeCommentFocused: Bool
     @State private var isEditingWorktreeComment: Bool = false
     @State private var worktreeCommentDraft: String = ""
     @State private var copiedTerminal: Bool = false
@@ -84,6 +85,12 @@ struct ThreadDetailView: View {
             isEditingWorktreeComment = false
             worktreeCommentDraft = ""
         }
+        .onChange(of: controller.escapeInlineEditToken) { _, _ in
+            if isEditingWorktreeComment {
+                isEditingWorktreeComment = false
+                worktreeCommentDraft = ""
+            }
+        }
     }
 
     // MARK: - Compact Non-Duplicated Top Bar
@@ -104,24 +111,22 @@ struct ThreadDetailView: View {
                 .help("Back (Esc)")
             }
 
-            // Contextual non-repeating breadcrumb — strictly single-line even at 900px min-width
+            // Contextual non-repeating breadcrumb — single combined Text so narrow windows never leave a dangling middot
             if isAgentThread {
-                HStack(spacing: 5) {
-                    Text(thread.summary.agentHarness?.displayName ?? "Agent")
-                        .font(DreamFont.sans(12, weight: .medium))
-                        .foregroundStyle(p.dim)
+                let harnessText = Text(thread.summary.agentHarness?.displayName ?? "Agent")
+                    .font(DreamFont.sans(12, weight: .medium))
+                    .foregroundColor(p.dim)
+                if let branch = thread.summary.branchName, !branch.isEmpty {
+                    (harnessText + Text("  ·  \(branch)").font(DreamFont.mono(11)).foregroundColor(p.faint))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .layoutPriority(1)
-                    if let branch = thread.summary.branchName {
-                        Text("· \(branch)")
-                            .font(DreamFont.mono(11))
-                            .foregroundStyle(p.faint)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
+                        .frame(minWidth: 52, alignment: .leading)
+                } else {
+                    harnessText
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(minWidth: 52, alignment: .leading)
                 }
-                .frame(minWidth: 52, alignment: .leading)
             } else {
                 HStack(spacing: 5) {
                     Text(thread.summary.channelOrWorkspace ?? thread.summary.senderName)
@@ -182,8 +187,8 @@ struct ThreadDetailView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .help("Open terminal tab in Orca")
             } else {
-                // Copycat's 100× Moat: Hand off any Teams/Outlook message to an Orca coding agent!
-                if !controller.orcaSessions.isEmpty {
+                // Copycat's 100× Moat: Hand off any Teams/Outlook message to an existing OR fresh Orca coding agent!
+                if !controller.orcaSessions.isEmpty || !controller.orcaProjects.isEmpty {
                     Button {
                         controller.openAgentHandoff(for: thread)
                     } label: {
@@ -201,7 +206,7 @@ struct ThreadDetailView: View {
                     }
                     .buttonStyle(DreamPressButtonStyle())
                     .fixedSize(horizontal: true, vertical: false)
-                    .help("Hand off to an Orca coding agent (A)")
+                    .help("Hand off to an Orca coding agent (A / ⌘⇧A)")
                 }
 
                 if let urlStr = thread.summary.webUrl, let url = URL(string: urlStr) {
@@ -468,13 +473,13 @@ struct ThreadDetailView: View {
                                         .foregroundStyle(p.faint)
                                 }
 
-                                if let toSum = thread.summary.toRecipientsSummary, !toSum.isEmpty {
+                                if !msg.isFromUser, let toSum = thread.summary.toRecipientsSummary, !toSum.isEmpty {
                                     Text("To: \(toSum)")
                                         .font(DreamFont.sans(11.5))
                                         .foregroundStyle(p.faint)
                                         .lineLimit(1)
                                 }
-                                if let ccSum = thread.summary.ccRecipientsSummary, !ccSum.isEmpty {
+                                if !msg.isFromUser, let ccSum = thread.summary.ccRecipientsSummary, !ccSum.isEmpty {
                                     Text("CC: \(ccSum)")
                                         .font(DreamFont.sans(11.5))
                                         .foregroundStyle(p.faint)
@@ -483,7 +488,7 @@ struct ThreadDetailView: View {
                             }
                         }
 
-                        if !controller.activeThreadAttachments.isEmpty || thread.summary.hasAttachments {
+                        if !msg.isFromUser && (!controller.activeThreadAttachments.isEmpty || thread.summary.hasAttachments) {
                             HStack(spacing: 6) {
                                 if controller.activeThreadAttachments.isEmpty {
                                     HStack(spacing: 5) {
@@ -619,6 +624,7 @@ struct ThreadDetailView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                         }
                         .buttonStyle(DreamPressButtonStyle(scale: 0.98))
+                        .help(tab == .chat ? "Conversation" : (tab == .diff ? "Git Diff (D)" : "Terminal (T)"))
                     }
                 }
                 .padding(2)
@@ -724,6 +730,7 @@ struct ThreadDetailView: View {
                                 .textFieldStyle(.plain)
                                 .font(DreamFont.sans(11.5))
                                 .foregroundStyle(p.text)
+                                .focused($worktreeCommentFocused)
                                 .onSubmit {
                                     let note = worktreeCommentDraft
                                     isEditingWorktreeComment = false
@@ -760,6 +767,7 @@ struct ThreadDetailView: View {
                         Button {
                             worktreeCommentDraft = thread.summary.worktreeComment ?? ""
                             isEditingWorktreeComment = true
+                            DispatchQueue.main.async { worktreeCommentFocused = true }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "text.bubble")
@@ -1250,7 +1258,7 @@ struct ThreadDetailView: View {
                 .lineSpacing(3.8)
                 .foregroundStyle(Color(hex: 0xEDEEF0))
                 .textSelection(.enabled)
-                .frame(maxWidth: .infinity, minHeight: 280, alignment: .topLeading)
+                .frame(maxWidth: .infinity, minHeight: 220, alignment: .topLeading)
                 .padding(14)
                 .background(Color(hex: 0x15171B))
         }

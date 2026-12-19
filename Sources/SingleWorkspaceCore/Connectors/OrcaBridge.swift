@@ -334,6 +334,12 @@ public actor OrcaBridge {
         return false
     }
 
+    public static func sanitizeWorktreeSlug(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+    }
+
     /// Creates a brand-new isolated Orca worktree and launches the selected coding agent (`claude`, `codex`, `gemini`, `grok`) in it.
     public func createWorktreeAgent(
         repoId: String,
@@ -341,16 +347,13 @@ public actor OrcaBridge {
         agent: OrcaSpawnAgentChoice,
         prompt: String,
         comment: String? = nil
-    ) async -> ExternalDeliveryResult {
+    ) async -> (result: ExternalDeliveryResult, worktreeId: String?, slug: String) {
+        let slug = Self.sanitizeWorktreeSlug(name)
         guard let cli = resolvedCLIPath() else {
-            return ExternalDeliveryResult(delivered: false, message: "Orca CLI not found on this Mac")
+            return (ExternalDeliveryResult(delivered: false, message: "Orca CLI not found on this Mac"), nil, slug)
         }
-        let slug = name
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "-", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         guard !slug.isEmpty else {
-            return ExternalDeliveryResult(delivered: false, message: "Enter a short task name for the new worktree")
+            return (ExternalDeliveryResult(delivered: false, message: "Enter a short task name for the new worktree"), nil, slug)
         }
         var args = [
             "worktree", "create",
@@ -368,15 +371,21 @@ public actor OrcaBridge {
         }
         args.append("--json")
 
-        let res = await runProcess(executable: cli, arguments: args)
+        // Use a generous 25s timeout so large git checkouts + setup hooks never abort mid-flight.
+        let res = await runProcess(executable: cli, arguments: args, timeoutSeconds: 25.0)
         if res.exitCode == 0,
            let json = Self.extractJSONObject(from: res.stdout),
            (json["ok"] as? Bool) == true {
-            return ExternalDeliveryResult(delivered: true, message: "Launched \(agent.label) in new worktree \"\(slug)\"")
+            let wtId = ((json["result"] as? [String: Any])?["worktree"] as? [String: Any])?["id"] as? String
+            return (ExternalDeliveryResult(delivered: true, message: "Launched \(agent.label) in new worktree \"\(slug)\""), wtId, slug)
         }
-        return ExternalDeliveryResult(
-            delivered: false,
-            message: Self.extractErrorMessage(from: res.stdout) ?? "Could not create Orca worktree"
+        return (
+            ExternalDeliveryResult(
+                delivered: false,
+                message: Self.extractErrorMessage(from: res.stdout) ?? "Could not create Orca worktree"
+            ),
+            nil,
+            slug
         )
     }
 
@@ -443,9 +452,22 @@ public actor OrcaBridge {
             )
         }
 
-        async let statusRes = runProcess(executable: gitBin, arguments: ["-C", trimmedPath, "status", "--porcelain=v1", "-uall"])
-        async let unstagedRes = runProcess(executable: gitBin, arguments: ["-C", trimmedPath, "diff", "--no-color", "--unified=3"])
-        async let stagedRes = runProcess(executable: gitBin, arguments: ["-C", trimmedPath, "diff", "--cached", "--no-color", "--unified=3"])
+        // Disable core.quotepath so Unicode/German filenames stay verbatim, and hard-cap diff stdout at 512 KB for <50 MB RAM.
+        async let statusRes = runProcess(
+            executable: gitBin,
+            arguments: ["-C", trimmedPath, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
+            maxOutputBytes: 262_144
+        )
+        async let unstagedRes = runProcess(
+            executable: gitBin,
+            arguments: ["-C", trimmedPath, "-c", "core.quotepath=false", "diff", "--no-color", "--unified=3"],
+            maxOutputBytes: 524_288
+        )
+        async let stagedRes = runProcess(
+            executable: gitBin,
+            arguments: ["-C", trimmedPath, "-c", "core.quotepath=false", "diff", "--cached", "--no-color", "--unified=3"],
+            maxOutputBytes: 524_288
+        )
 
         let (statusOut, unstagedOut, stagedOut) = await (statusRes, unstagedRes, stagedRes)
         if statusOut.exitCode != 0 {
@@ -490,10 +512,16 @@ public actor OrcaBridge {
             guard !section.isEmpty else { continue }
             let lines = section.components(separatedBy: "\n")
             guard let header = lines.first else { continue }
-            // Header looks like: `a/path/to/file b/path/to/file`
+            // Header looks like: `a/path/to/file b/path/to/file` or quoted `"a/Übersicht File.swift" "b/Übersicht File.swift"`
             let path: String
-            if let bRange = header.range(of: " b/") {
-                path = String(header[bRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let quotedB = header.range(of: " \"b/") {
+                path = String(header[quotedB.upperBound...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            } else if let bRange = header.range(of: " b/") {
+                path = String(header[bRange.upperBound...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
             } else {
                 continue
             }
@@ -1092,8 +1120,13 @@ public actor OrcaBridge {
         return nil
     }
 
-    private func runProcess(executable: String, arguments: [String]) async -> (exitCode: Int32, stdout: String) {
-        let timeoutSeconds = self.commandTimeoutSeconds
+    private func runProcess(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: Double? = nil,
+        maxOutputBytes: Int? = nil
+    ) async -> (exitCode: Int32, stdout: String) {
+        let effectiveTimeout = timeoutSeconds ?? self.commandTimeoutSeconds
         return await withCheckedContinuation { continuation in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
@@ -1112,7 +1145,7 @@ public actor OrcaBridge {
             let box = ProcessResumeBox(continuation)
 
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.schedule(deadline: .now() + effectiveTimeout)
             timer.setEventHandler {
                 if process.isRunning {
                     process.terminate()
@@ -1124,12 +1157,26 @@ public actor OrcaBridge {
             do {
                 try process.run()
                 try? outPipe.fileHandleForWriting.close()
-                // Drain stdout concurrently so >64 KB JSON outputs never block the kernel pipe buffer.
+                // Drain stdout concurrently with optional byte cap so multi-MB diffs never bloat RAM.
                 DispatchQueue.global(qos: .utility).async {
-                    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    let reader = outPipe.fileHandleForReading
+                    var collected = Data()
+                    if let cap = maxOutputBytes {
+                        while collected.count < cap {
+                            let chunk = reader.readData(ofLength: min(32_768, cap - collected.count))
+                            if chunk.isEmpty { break }
+                            collected.append(chunk)
+                        }
+                        if collected.count >= cap && process.isRunning {
+                            process.terminate()
+                        }
+                    } else {
+                        collected = reader.readDataToEndOfFile()
+                    }
+                    try? reader.close()
                     process.waitUntilExit()
                     timer.cancel()
-                    let output = String(data: data, encoding: .utf8) ?? ""
+                    let output = String(decoding: collected, as: UTF8.self)
                     box.resumeOnce(code: process.terminationStatus, output: output)
                 }
             } catch {

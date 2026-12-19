@@ -564,8 +564,8 @@ struct CoreTests {
 
     @Test("TeamsMessageFormatter enforces clean HTML blank-line spacers and escapes special chars")
     func teamsHTMLFormatting() {
-        let html = TeamsMessageFormatter.formatHTML("Line 1\n\nLine 2 & <check>", footerText: "Sent via Single Workspace")
-        #expect(html == "<p>Line 1</p><p>&nbsp;</p><p>Line 2 &amp; &lt;check&gt;</p><p>&nbsp;</p><p><em>Sent via Single Workspace</em></p>")
+        let html = TeamsMessageFormatter.formatHTML("Line 1\n\nLine 2 & <check>", footerText: "Sent via Copycat")
+        #expect(html == "<p>Line 1</p><p>&nbsp;</p><p>Line 2 &amp; &lt;check&gt;</p><p>&nbsp;</p><p><em>Sent via Copycat</em></p>")
     }
 
     @Test("Orca ADE parser extracts workspaceStatus, comments, PR links, pinned priority, subagents, gates, automations & git diff")
@@ -696,5 +696,218 @@ struct CoreTests {
         #expect(fetched?.summary.worktreeComment == "Updated checkpoint")
         #expect(fetched?.summary.linkedIssueLabel == "PR #418")
         #expect(fetched?.summary.isPinned == true)
+
+        // Clearing worktree comment MUST store NULL (never empty string "")
+        try await db.updateOrcaWorktreeMetadata(worktreeId: "repo-1::/tmp/wt-pinned", workspaceStatus: nil, comment: "", clearComment: true)
+        #expect(try await db.fetchThreadDetail(id: "orca-pane-tab-p:leaf-1")?.summary.worktreeComment == nil)
+    }
+
+    @Test("Cross-feature regressions: Snooze clear on Done/Reply, Outlook/Teams reply persistence across sync, re-link cleanup, and quoted Unicode git diffs")
+    func crossFeatureRegressionSuite() async throws {
+        let db = try LocalDatabase(path: ":memory:")
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let mail = ThreadDetail(
+            summary: InboxRowSummary(
+                id: "outlook-live-reg1",
+                source: .outlook,
+                scope: .work,
+                bucket: .needsYou,
+                replyState: .needsYourReply,
+                priority: .high,
+                isUnread: true,
+                senderName: "Alex Rivera",
+                title: "Q4 Sign-off",
+                preview: "Can we confirm?",
+                updatedAt: t0
+            ),
+            whereLabel: "Outlook",
+            messages: [
+                MessageItem(id: "m-in", threadId: "outlook-live-reg1", authorName: "Alex Rivera", isFromUser: false, body: "Can we confirm?", timestamp: t0)
+            ]
+        )
+        let agentA = ThreadDetail(
+            summary: InboxRowSummary(id: "orca-pane-a", source: .orca, scope: .work, bucket: .inProgress, priority: .medium, isUnread: false, senderName: "Claude", projectName: "api", title: "A", preview: "A", agentHarness: .claude, agentState: .working, updatedAt: t0),
+            whereLabel: "api",
+            messages: []
+        )
+        let agentB = ThreadDetail(
+            summary: InboxRowSummary(id: "orca-pane-b", source: .orca, scope: .work, bucket: .inProgress, priority: .medium, isUnread: false, senderName: "Codex", projectName: "api", title: "B", preview: "B", agentHarness: .codex, agentState: .working, updatedAt: t0),
+            whereLabel: "api",
+            messages: []
+        )
+
+        try await db.upsertThreads([mail, agentA, agentB], preserveUserBucket: false, pruneSource: nil)
+
+        // 1. Snooze -> Done MUST clear snooze_until so subsequent sync & wakeDueSnoozedThreads NEVER resurrect it
+        try await db.snoozeThread(threadId: "outlook-live-reg1", until: Date().addingTimeInterval(-30))
+        try await db.updateBucket(threadId: "outlook-live-reg1", bucket: .closed)
+        #expect(try await db.fetchThreadDetail(id: "outlook-live-reg1")?.summary.snoozeUntil == nil)
+        #expect(try await db.wakeDueSnoozedThreads(now: Date()).isEmpty)
+        try await db.upsertThreads([mail], preserveUserBucket: true, pruneSource: nil)
+        #expect(try await db.fetchThreadDetail(id: "outlook-live-reg1")?.summary.bucket == .closed)
+
+        // 2. Sent reply on Outlook/Teams MUST survive subsequent sync ticks (bucket, replyState, preview, and sent message preserved!)
+        let sentMsg = MessageItem(id: "sent-local-1", threadId: "outlook-live-reg1", authorName: "You", isFromUser: true, body: "Confirmed!", timestamp: t0.addingTimeInterval(120))
+        try await db.appendMessage(sentMsg, clearDraft: true)
+        try await db.updateReplyState(threadId: "outlook-live-reg1", replyState: .youReplied, bucket: .inProgress, preview: "You: Confirmed!")
+        try await db.upsertThreads([mail], preserveUserBucket: true, pruneSource: nil)
+        let afterReplySync = try await db.fetchThreadDetail(id: "outlook-live-reg1")
+        #expect(afterReplySync?.summary.bucket == .inProgress)
+        #expect(afterReplySync?.summary.replyState == .youReplied)
+        #expect(afterReplySync?.summary.preview == "You: Confirmed!")
+        #expect(afterReplySync?.messages.contains(where: { $0.id == "sent-local-1" }) == true)
+
+        // 3. Re-linking human thread from Agent A -> Agent B MUST clear Agent A's dangling linked_thread_id
+        try await db.linkThreads(humanThreadId: "outlook-live-reg1", agentThreadId: "orca-pane-a")
+        #expect(try await db.fetchThreadDetail(id: "orca-pane-a")?.summary.linkedThreadId == "outlook-live-reg1")
+        try await db.linkThreads(humanThreadId: "outlook-live-reg1", agentThreadId: "orca-pane-b")
+        #expect(try await db.fetchThreadDetail(id: "orca-pane-a")?.summary.linkedThreadId == nil)
+        #expect(try await db.fetchThreadDetail(id: "orca-pane-b")?.summary.linkedThreadId == "outlook-live-reg1")
+        #expect(try await db.fetchThreadDetail(id: "outlook-live-reg1")?.summary.linkedThreadId == "orca-pane-b")
+
+        // 4. Quoted Unicode / space filenames in git diff MUST parse cleanly
+        let unicodeStatus = " M \"Sources/Übersicht File.swift\"\n"
+        let unicodeDiff = """
+        diff --git "a/Sources/Übersicht File.swift" "b/Sources/Übersicht File.swift"
+        --- "a/Sources/Übersicht File.swift"
+        +++ "b/Sources/Übersicht File.swift"
+        @@ -1,2 +1,2 @@
+        -let x = 1
+        +let x = 2
+        """
+        let unicodeSnap = OrcaBridge.parseGitStatusAndDiff(
+            statusOutput: unicodeStatus,
+            diffOutput: unicodeDiff,
+            worktreePath: "/tmp/wt",
+            branch: "main"
+        )
+        #expect(unicodeSnap.files.count == 1)
+        #expect(unicodeSnap.files[0].path == "Sources/Übersicht File.swift")
+        #expect(unicodeSnap.totalAdditions == 1)
+        #expect(unicodeSnap.totalDeletions == 1)
+    }
+
+    @Test("Round 2 regressions: Teams channel root reply ID, local reply dedup, woken Orca snooze, clearStatus rollback, Monday Next-Week snooze & channel smart label")
+    func roundTwoHardeningSuite() async throws {
+        // 1. Teams channel thread MUST target the top-level root post (`replyToId == nil`), NEVER a child reply ID
+        let channel = TeamsChannelDescriptor(teamId: "team-1", teamName: "Platform", channelId: "ch-1", displayName: "release-ops", webUrl: nil)
+        let rawChannelMessages: [[String: Any]] = [
+            [
+                "id": "root-100",
+                "messageType": "message",
+                "createdDateTime": "2026-12-19T10:00:00Z",
+                "from": ["user": ["id": "u-priya", "displayName": "Priya Nair"]],
+                "body": ["contentType": "text", "content": "Are we green to ship 0.4.0?"]
+            ],
+            [
+                "id": "reply-200",
+                "replyToId": "root-100",
+                "messageType": "message",
+                "createdDateTime": "2026-12-19T10:05:00Z",
+                "from": ["user": ["id": "u-sam", "displayName": "Sam Patel"]],
+                "body": ["contentType": "text", "content": "@Jordan smoke checks passed?"]
+            ]
+        ]
+        let builtChannel = M365MCPClient.buildTeamsChannelThread(
+            channel: channel,
+            rawMessages: rawChannelMessages,
+            myUserId: "u-jordan",
+            myDisplayName: "Jordan Lee"
+        )
+        #expect(builtChannel != nil)
+        #expect(builtChannel?.summary.recipientTarget == "team-1|ch-1|root-100")
+        #expect(builtChannel?.summary.preview.contains("Sam Patel") == true)
+
+        // SmartLabelEngine MUST say `channel "#release-ops"` (not `chat "#release-ops"`) for Teams channels
+        if let summary = builtChannel?.summary {
+            let candidate = SmartLabelEngine.recommendedRule(for: summary)
+            #expect(candidate?.displayLabel == "channel \"#release-ops\"")
+        }
+
+        // 2. Local sent Teams reply MUST NOT duplicate when Graph returns the server message with a slightly earlier timestamp
+        let db = try LocalDatabase(path: ":memory:")
+        let t0 = Date(timeIntervalSince1970: 1_760_010_000)
+        let serverTime = t0.addingTimeInterval(10)
+        let clientPostRTT = t0.addingTimeInterval(11.5)
+        let teamsThread = ThreadDetail(
+            summary: InboxRowSummary(
+                id: "teams-live-dedup",
+                source: .teams,
+                scope: .work,
+                bucket: .needsYou,
+                replyState: .needsYourReply,
+                priority: .high,
+                isUnread: true,
+                senderName: "Maya Chen",
+                title: "Maya Chen",
+                preview: "Ping?",
+                updatedAt: t0
+            ),
+            whereLabel: "Teams",
+            messages: [
+                MessageItem(id: "teams-msg-1", threadId: "teams-live-dedup", authorName: "Maya Chen", isFromUser: false, body: "Ping?", timestamp: t0)
+            ]
+        )
+        try await db.upsertThread(teamsThread)
+        // Optimistic local append with slightly later client post-RTT timestamp (even if serverMessageId were nil)
+        try await db.appendMessage(
+            MessageItem(id: "sent-local-uuid", threadId: "teams-live-dedup", authorName: "You", isFromUser: true, body: "On it!", timestamp: clientPostRTT),
+            clearDraft: true
+        )
+        // Hydration returns the server echo (`teams-msg-2`, timestamp 1.5s earlier)
+        try await db.replaceMessages(threadId: "teams-live-dedup", messages: [
+            MessageItem(id: "teams-msg-1", threadId: "teams-live-dedup", authorName: "Maya Chen", isFromUser: false, body: "Ping?", timestamp: t0),
+            MessageItem(id: "teams-msg-2", threadId: "teams-live-dedup", authorName: "You", isFromUser: true, body: "On it!", timestamp: serverTime)
+        ])
+        let hydrated = try await db.fetchThreadDetail(id: "teams-live-dedup")
+        #expect(hydrated?.messages.filter(\.isFromUser).count == 1)
+
+        // 3. Woken snoozed Orca session MUST survive subsequent Orca sync ticks + clearStatus rollback MUST clear to NULL
+        let orcaTD = ThreadDetail(
+            summary: InboxRowSummary(
+                id: "orca-pane-snooze1",
+                source: .orca,
+                scope: .work,
+                bucket: .inProgress,
+                priority: .medium,
+                isUnread: false,
+                senderName: "Claude",
+                projectName: "api-gateway",
+                title: "Snoozed session",
+                preview: "Working",
+                agentHarness: .claude,
+                agentState: .working,
+                updatedAt: t0,
+                orcaWorkspaceId: "wt-rollback",
+                workspaceStatus: nil
+            ),
+            whereLabel: "api-gateway",
+            messages: []
+        )
+        try await db.upsertThread(orcaTD)
+        try await db.snoozeThread(threadId: "orca-pane-snooze1", until: t0.addingTimeInterval(-60))
+        _ = try await db.wakeDueSnoozedThreads(now: t0)
+        // Re-sync same timestamp -> MUST keep woken Needs reply bucket & Snooze ended badge!
+        try await db.upsertThreads([orcaTD], preserveUserBucket: true, pruneSource: nil)
+        let wokenOrca = try await db.fetchThreadDetail(id: "orca-pane-snooze1")
+        #expect(wokenOrca?.summary.bucket == .needsYou)
+        #expect(wokenOrca?.summary.whyBadge == "Snooze ended")
+
+        // Rollback worktree status back to nil via clearStatus: true
+        try await db.updateOrcaWorktreeMetadata(worktreeId: "wt-rollback", workspaceStatus: "in-review", comment: nil)
+        #expect(try await db.fetchThreadDetail(id: "orca-pane-snooze1")?.summary.workspaceStatus == "in-review")
+        try await db.updateOrcaWorktreeMetadata(worktreeId: "wt-rollback", workspaceStatus: nil, comment: nil, clearStatus: true)
+        #expect(try await db.fetchThreadDetail(id: "orca-pane-snooze1")?.summary.workspaceStatus == nil)
+
+        // 4. SnoozePreset.nextWeek on Monday 8:00 AM MUST advance to NEXT Monday (7 days later), NOT today at 9:00 AM
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let monday8am = utcCal.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 8, minute: 0))!
+        #expect(utcCal.component(.weekday, from: monday8am) == 2)
+        let wake = SnoozePreset.nextWeek.wakeDate(from: monday8am, calendar: utcCal)
+        #expect(wake.timeIntervalSince(monday8am) > 6 * 86_400)
+        #expect(utcCal.component(.weekday, from: wake) == 2)
+        #expect(utcCal.component(.hour, from: wake) == 9)
     }
 }

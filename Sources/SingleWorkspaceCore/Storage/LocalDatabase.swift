@@ -353,11 +353,24 @@ public actor LocalDatabase {
                         s.isUnread = prev.isUnread
                     }
 
-                    // Preserve explicit Done / Muted triage or active time-based Snooze unless strictly newer activity arrived
+                    // Preserve explicit user triage, active snooze, woken snooze, and sent replies when no strictly newer activity arrived
                     if sameOrOlder {
                         if let snooze = prev.snoozeUntil, snooze > Date().timeIntervalSince1970 {
                             s.snoozeUntil = Date(timeIntervalSince1970: snooze)
                             s.bucket = .inProgress
+                        } else if s.source == .outlook || s.source == .teams {
+                            s.bucket = prev.bucket
+                            s.replyState = prev.replyState
+                            if let prevBadge = prev.whyBadge, prevBadge == "Snooze ended" {
+                                s.whyBadge = prevBadge
+                            }
+                            if prev.replyState == .youReplied {
+                                s.preview = prev.preview
+                                s.updatedAt = Date(timeIntervalSince1970: prev.updatedAt)
+                            }
+                        } else if prev.whyBadge == "Snooze ended" {
+                            s.bucket = prev.bucket
+                            s.whyBadge = prev.whyBadge
                         } else if prev.bucket == .closed || prev.bucket == .hidden {
                             s.bucket = prev.bucket
                         }
@@ -378,7 +391,12 @@ public actor LocalDatabase {
                         rawTerminalTail: detail.rawTerminalTail ?? prev.rawTail
                     )
                 }
-                try writeThreadRow(db: db, detail: effective, preserveHydratedMailBody: isUnchangedTimestamp && effective.summary.source == .outlook)
+                try writeThreadRow(
+                    db: db,
+                    detail: effective,
+                    preserveHydratedMailBody: isUnchangedTimestamp && effective.summary.source == .outlook,
+                    preserveLocalUserReplies: effective.summary.source == .teams || effective.summary.source == .outlook
+                )
             }
 
             if let pruneSource {
@@ -405,7 +423,12 @@ public actor LocalDatabase {
         }
     }
 
-    private func writeThreadRow(db: OpaquePointer, detail: ThreadDetail, preserveHydratedMailBody: Bool = false) throws {
+    private func writeThreadRow(
+        db: OpaquePointer,
+        detail: ThreadDetail,
+        preserveHydratedMailBody: Bool = false,
+        preserveLocalUserReplies: Bool = false
+    ) throws {
         let s = detail.summary
         // Use ON CONFLICT DO UPDATE (never INSERT OR REPLACE) so SQLite foreign_keys ON DELETE CASCADE
         // does not wipe child messages/steps/options on every sync tick.
@@ -535,9 +558,19 @@ public actor LocalDatabase {
         }
 
         if !preserveHydratedMailBody {
+            let localReplies: [MessageItem]
+            if preserveLocalUserReplies {
+                let existingMsgs = (try? fetchMessages(db: db, threadId: s.id)) ?? []
+                localReplies = Self.unmatchedLocalUserReplies(existing: existingMsgs, incoming: detail.messages)
+            } else {
+                localReplies = []
+            }
             try deleteByThread(db: db, table: "messages", threadId: s.id)
             for msg in detail.messages {
                 try insertMessage(db: db, msg: msg)
+            }
+            for reply in localReplies {
+                try insertMessage(db: db, msg: reply)
             }
         }
 
@@ -740,7 +773,7 @@ public actor LocalDatabase {
 
     public func updateBucket(threadId: String, bucket: InboxBucket, hiddenReason: String? = nil, markRead: Bool = true) throws {
         guard let db else { return }
-        let sql = "UPDATE threads SET bucket = ?, hidden_reason = ?, is_unread = CASE WHEN ? = 1 THEN 0 ELSE is_unread END WHERE id = ?;"
+        let sql = "UPDATE threads SET bucket = ?, hidden_reason = ?, snooze_until = NULL, is_unread = CASE WHEN ? = 1 THEN 0 ELSE is_unread END WHERE id = ?;"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -758,8 +791,8 @@ public actor LocalDatabase {
     public func updateReplyState(threadId: String, replyState: ReplyState, bucket: InboxBucket, preview: String? = nil) throws {
         guard let db else { return }
         let sql = preview != nil
-            ? "UPDATE threads SET reply_state = ?, bucket = ?, preview = ?, is_unread = 0, updated_at = ? WHERE id = ?;"
-            : "UPDATE threads SET reply_state = ?, bucket = ?, is_unread = 0 WHERE id = ?;"
+            ? "UPDATE threads SET reply_state = ?, bucket = ?, preview = ?, snooze_until = NULL, is_unread = 0, updated_at = ? WHERE id = ?;"
+            : "UPDATE threads SET reply_state = ?, bucket = ?, snooze_until = NULL, is_unread = 0 WHERE id = ?;"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
@@ -785,20 +818,35 @@ public actor LocalDatabase {
         _ = sqlite3_step(stmt)
     }
 
-    public func updateOrcaWorktreeMetadata(worktreeId: String, workspaceStatus: String?, comment: String?) throws {
+    public func updateOrcaWorktreeMetadata(
+        worktreeId: String,
+        workspaceStatus: String?,
+        comment: String?,
+        clearStatus: Bool = false,
+        clearComment: Bool = false
+    ) throws {
         guard let db else { return }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        let sql = """
-        UPDATE threads
-        SET workspace_status = COALESCE(?, workspace_status),
-            worktree_comment = COALESCE(?, worktree_comment)
-        WHERE orca_workspace_id = ?;
-        """
+        let normalizedComment: String? = {
+            guard let c = comment?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty else { return nil }
+            return c
+        }()
+        let shouldClearComment = clearComment || (comment != nil && normalizedComment == nil)
+        let statusClause = clearStatus ? "workspace_status = NULL" : "workspace_status = COALESCE(?, workspace_status)"
+        let commentClause = shouldClearComment ? "worktree_comment = NULL" : "worktree_comment = COALESCE(?, worktree_comment)"
+        let sql = "UPDATE threads SET \(statusClause), \(commentClause) WHERE orca_workspace_id = ?;"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
-        bindOptionalText(stmt, 1, workspaceStatus)
-        bindOptionalText(stmt, 2, comment)
-        bindText(stmt, 3, worktreeId)
+        var idx: Int32 = 1
+        if !clearStatus {
+            bindOptionalText(stmt, idx, workspaceStatus)
+            idx += 1
+        }
+        if !shouldClearComment {
+            bindOptionalText(stmt, idx, normalizedComment)
+            idx += 1
+        }
+        bindText(stmt, idx, worktreeId)
         _ = sqlite3_step(stmt)
     }
 
@@ -816,14 +864,38 @@ public actor LocalDatabase {
         guard let db else { return }
         try Self.execRaw(db: db, sql: "BEGIN IMMEDIATE;")
         do {
+            let existing = (try? fetchMessages(db: db, threadId: threadId)) ?? []
+            let preservedLocalReplies = Self.unmatchedLocalUserReplies(existing: existing, incoming: messages)
             try deleteByThread(db: db, table: "messages", threadId: threadId)
             for msg in messages {
                 try insertMessage(db: db, msg: msg)
+            }
+            for reply in preservedLocalReplies {
+                try insertMessage(db: db, msg: reply)
             }
             try Self.execRaw(db: db, sql: "COMMIT;")
         } catch {
             try? Self.execRaw(db: db, sql: "ROLLBACK;")
             throw error
+        }
+    }
+
+    /// Preserves optimistic local user replies that haven't appeared in the server feed yet,
+    /// while avoiding duplicates when Graph returns the same message with a slightly earlier server timestamp.
+    private static func unmatchedLocalUserReplies(existing: [MessageItem], incoming: [MessageItem]) -> [MessageItem] {
+        let latestIncoming = incoming.map(\.timestamp).max() ?? .distantPast
+        let incomingIds = Set(incoming.map(\.id))
+        let incomingUserMessages = incoming.filter(\.isFromUser)
+        return existing.filter { local in
+            guard local.isFromUser, !incomingIds.contains(local.id), local.timestamp > latestIncoming else {
+                return false
+            }
+            let localTrimmed = local.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            let alreadyReturnedByServer = incomingUserMessages.contains { remote in
+                remote.body.trimmingCharacters(in: .whitespacesAndNewlines) == localTrimmed
+                    && abs(remote.timestamp.timeIntervalSince(local.timestamp)) <= 60
+            }
+            return !alreadyReturnedByServer
         }
     }
 
@@ -889,11 +961,27 @@ public actor LocalDatabase {
         return woken
     }
 
-    /// Links a human conversation (Teams / Outlook) bidirectionally with an Orca agent session.
+    /// Links a human conversation (Teams / Outlook) bidirectionally with an Orca agent session,
+    /// cleanly clearing any previous dangling reciprocal link so stale agents remain prunable.
     public func linkThreads(humanThreadId: String, agentThreadId: String?) throws {
         guard let db else { return }
         try Self.execRaw(db: db, sql: "BEGIN IMMEDIATE;")
         do {
+            var clearPrev: OpaquePointer?
+            defer { sqlite3_finalize(clearPrev) }
+            if sqlite3_prepare_v2(db, "UPDATE threads SET linked_thread_id = NULL WHERE linked_thread_id = ?;", -1, &clearPrev, nil) == SQLITE_OK, let clearPrev {
+                bindText(clearPrev, 1, humanThreadId)
+                _ = sqlite3_step(clearPrev)
+            }
+            if let agentThreadId {
+                var clearAgentPrev: OpaquePointer?
+                defer { sqlite3_finalize(clearAgentPrev) }
+                if sqlite3_prepare_v2(db, "UPDATE threads SET linked_thread_id = NULL WHERE linked_thread_id = ?;", -1, &clearAgentPrev, nil) == SQLITE_OK, let clearAgentPrev {
+                    bindText(clearAgentPrev, 1, agentThreadId)
+                    _ = sqlite3_step(clearAgentPrev)
+                }
+            }
+
             var stmt1: OpaquePointer?
             defer { sqlite3_finalize(stmt1) }
             if sqlite3_prepare_v2(db, "UPDATE threads SET linked_thread_id = ? WHERE id = ?;", -1, &stmt1, nil) == SQLITE_OK, let stmt1 {
@@ -1289,6 +1377,9 @@ public actor LocalDatabase {
 
     private struct ExistingThreadMeta {
         let bucket: InboxBucket
+        let replyState: ReplyState
+        let whyBadge: String?
+        let preview: String
         let updatedAt: Double
         let isUnread: Bool
         let rawTail: String?
@@ -1307,7 +1398,8 @@ public actor LocalDatabase {
         defer { sqlite3_finalize(stmt) }
         let sql = """
         SELECT id, bucket, updated_at, is_unread, raw_terminal_tail, folder_id, is_starred,
-               snooze_until, linked_thread_id, has_attachments, to_recipients, cc_recipients
+               snooze_until, linked_thread_id, has_attachments, to_recipients, cc_recipients,
+               reply_state, why_badge, preview
         FROM threads;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -1318,8 +1410,12 @@ public actor LocalDatabase {
                let bucketRaw = colText(stmt, 1),
                let bucket = InboxBucket(rawValue: bucketRaw) {
                 let snoozeVal: Double? = sqlite3_column_type(stmt, 7) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 7)
+                let replyState = colText(stmt, 12).flatMap(ReplyState.init(rawValue:)) ?? .needsYourReply
                 map[id] = ExistingThreadMeta(
                     bucket: bucket,
+                    replyState: replyState,
+                    whyBadge: colText(stmt, 13),
+                    preview: colText(stmt, 14) ?? "",
                     updatedAt: sqlite3_column_double(stmt, 2),
                     isUnread: sqlite3_column_int(stmt, 3) == 1,
                     rawTail: colText(stmt, 4),

@@ -176,15 +176,22 @@ struct RootShellView: View {
                 DispatchQueue.main.async { inlineFolderFocused = true }
             }
         }
+        .onChange(of: controller.escapeInlineEditToken) { _, _ in
+            if renamingFolderId != nil {
+                renamingFolderId = nil
+                renameFolderDraft = ""
+            }
+        }
         .onAppear {
             if enableLiveServices {
+                controller.isWindowOccluded = false
                 keyboardRouter.install(controller: controller)
             }
         }
         .onDisappear {
             if enableLiveServices {
                 keyboardRouter.uninstall()
-                controller.stopBackgroundTasks()
+                controller.pauseWindowScopedTasks()
             }
         }
         .task {
@@ -220,14 +227,10 @@ struct RootShellView: View {
                     controller.selectOutlookView()
                 }
                 SidebarRailIcon(icon: "cpu", active: controller.destination == .agents, hasDot: controller.activeOrcaAttentionCount > 0, help: "Agents (⌘4)") {
-                    controller.dismissAllOverlays()
-                    controller.showOnboarding = false
-                    controller.destination = .agents
+                    controller.selectAgentsView()
                 }
                 SidebarRailIcon(icon: "link", active: controller.destination == .connections, hasDot: !controller.m365Auth.signedIn, help: "Connections (⌘5)") {
-                    controller.dismissAllOverlays()
-                    controller.showOnboarding = false
-                    controller.destination = .connections
+                    controller.selectConnectionsView()
                 }
 
                 Spacer()
@@ -236,9 +239,7 @@ struct RootShellView: View {
                     withAnimation(DreamMotion.snappy) { controller.sidebarCollapsed = false }
                 }
                 SidebarRailIcon(icon: "slider.horizontal.3", active: controller.destination == .settings, hasDot: false, help: "Settings (⌘,)") {
-                    controller.dismissAllOverlays()
-                    controller.showOnboarding = false
-                    controller.destination = .settings
+                    controller.selectSettingsView()
                 }
             }
             .frame(width: 58)
@@ -288,6 +289,7 @@ struct RootShellView: View {
                         ) {
                             controller.selectInboxRoot()
                         }
+                        .help("All Inbox (⌘1)")
 
                         SidebarNavRow(
                             icon: "bubble.left.and.text.bubble.right",
@@ -297,6 +299,7 @@ struct RootShellView: View {
                         ) {
                             controller.selectTeamsView()
                         }
+                        .help("Microsoft Teams (⌘2)")
 
                         SidebarNavRow(
                             icon: "envelope",
@@ -306,6 +309,7 @@ struct RootShellView: View {
                         ) {
                             controller.selectOutlookView()
                         }
+                        .help("Microsoft Outlook (⌘3)")
 
                         SidebarNavRow(
                             icon: "cpu",
@@ -313,10 +317,9 @@ struct RootShellView: View {
                             count: controller.activeOrcaAttentionCount,
                             active: !controller.showOnboarding && controller.destination == .agents
                         ) {
-                            controller.dismissAllOverlays()
-                            controller.showOnboarding = false
-                            controller.destination = .agents
+                            controller.selectAgentsView()
                         }
+                        .help("Orca Agents (⌘4)")
 
                         Divider()
                             .overlay(palette.lineSubtle)
@@ -337,10 +340,9 @@ struct RootShellView: View {
                             hasWarningDot: !controller.m365Auth.signedIn,
                             active: !controller.showOnboarding && controller.destination == .connections
                         ) {
-                            controller.dismissAllOverlays()
-                            controller.showOnboarding = false
-                            controller.destination = .connections
+                            controller.selectConnectionsView()
                         }
+                        .help("Connections & Channels (⌘5)")
                     }
                 }
 
@@ -359,10 +361,9 @@ struct RootShellView: View {
                         count: nil,
                         active: !controller.showOnboarding && controller.destination == .settings
                     ) {
-                        controller.dismissAllOverlays()
-                        controller.showOnboarding = false
-                        controller.destination = .settings
+                        controller.selectSettingsView()
                     }
+                    .help("Settings (⌘,)")
 
                     SidebarIconMiniButton(icon: "keyboard", help: "Keyboard shortcuts (?)") {
                         withAnimation(DreamMotion.modalEnter) {
@@ -554,7 +555,8 @@ struct RootShellView: View {
                 controller.selectFolder(folder.id)
             }
             .dropDestination(for: String.self) { threadIds, _ in
-                guard let threadId = threadIds.first else { return false }
+                guard let threadId = threadIds.first,
+                      controller.allWorkRows.contains(where: { $0.id == threadId }) else { return false }
                 Task { await controller.assignThread(threadId, toFolder: folder.id) }
                 return true
             } isTargeted: { targeted in

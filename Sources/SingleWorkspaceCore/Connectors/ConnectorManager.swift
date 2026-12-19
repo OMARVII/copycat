@@ -46,7 +46,7 @@ public actor ConnectorRegistry {
                 source: .whatsapp,
                 enabled: false,
                 state: .disconnected,
-                subtitle: "Opt-in plugin slot · local bridge adapter coming soon (0 MB RAM)",
+                subtitle: "Opt-in plug-in slot · local bridge adapter (0 MB RAM when off)",
                 lastSyncedAt: nil,
                 itemCount: 0
             ),
@@ -54,7 +54,7 @@ public actor ConnectorRegistry {
                 source: .gmail,
                 enabled: false,
                 state: .disconnected,
-                subtitle: "Opt-in plugin slot · personal Gmail OAuth coming soon (0 MB RAM)",
+                subtitle: "Opt-in plug-in slot · personal Gmail OAuth (0 MB RAM when off)",
                 lastSyncedAt: nil,
                 itemCount: 0
             )

@@ -11,6 +11,8 @@ DMG_NAME="Copycat-${VERSION}-macos-${ARCH}.dmg"
 
 echo "1/4 Building release bundle..."
 "$ROOT/scripts/bundle-app.sh"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_DIR/Contents/Info.plist"
+codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 
 mkdir -p "$OUT_DIR"
 rm -f "$OUT_DIR/$ZIP_NAME" "$OUT_DIR/$DMG_NAME" "$OUT_DIR/SHA256SUMS.txt"

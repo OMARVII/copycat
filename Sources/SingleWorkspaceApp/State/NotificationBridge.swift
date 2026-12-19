@@ -65,7 +65,13 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         completionHandler()
         Task { @MainActor in
             NSApp.activate(ignoringOtherApps: true)
-            NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+            if let existing = NSApp.windows.first(where: { $0.canBecomeMain && $0.isVisible }) {
+                existing.makeKeyAndOrderFront(nil)
+            } else if let openMain = CopycatAppDelegate.openMainWindowHandler {
+                openMain()
+            } else {
+                NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+            }
             if let threadId {
                 self.onOpenThread?(threadId)
             }

@@ -385,7 +385,7 @@ struct AgentHandoffOverlay: View {
                             if targetMode == .newWorktree {
                                 return !selectedRepoId.isEmpty && !newWorktreeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             }
-                            return !selectedAgentId.isEmpty
+                            return !selectedAgentId.isEmpty && !controller.isSending(threadId: selectedAgentId)
                         }()
                         Button {
                             let prompt = instructionText
@@ -442,9 +442,13 @@ struct AgentHandoffOverlay: View {
             .padding(.top, 56)
         }
         .onAppear {
-            selectedAgentId = sourceThread.summary.linkedThreadId
-                ?? availableAgents.first?.id
-                ?? ""
+            let visibleCandidates = Array(availableAgents.prefix(8))
+            if let linked = sourceThread.summary.linkedThreadId,
+               visibleCandidates.contains(where: { $0.id == linked }) {
+                selectedAgentId = linked
+            } else {
+                selectedAgentId = visibleCandidates.first?.id ?? ""
+            }
             selectedRepoId = controller.orcaProjects.first?.id ?? ""
             let rawSlug = sourceThread.summary.title
                 .lowercased()
@@ -581,24 +585,26 @@ struct QuickComposeOverlay: View {
                         .overlay(alignment: .bottom) { Rectangle().fill(p.lineSubtle).frame(height: 1) }
 
                         if !contactSuggestions.isEmpty {
-                            HStack(spacing: 6) {
-                                ForEach(contactSuggestions) { person in
-                                    Button {
-                                        applyContact(person)
-                                    } label: {
-                                        Text("\(person.name) · \(person.email)")
-                                            .font(DreamFont.sans(11))
-                                            .foregroundStyle(p.text)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 8)
-                                            .frame(height: 22)
-                                            .background(p.wash)
-                                            .clipShape(Capsule())
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(contactSuggestions) { person in
+                                        Button {
+                                            applyContact(person)
+                                        } label: {
+                                            Text("\(person.name) · \(person.email)")
+                                                .font(DreamFont.sans(11))
+                                                .foregroundStyle(p.text)
+                                                .lineLimit(1)
+                                                .padding(.horizontal, 8)
+                                                .frame(height: 22)
+                                                .background(p.wash)
+                                                .clipShape(Capsule())
+                                        }
+                                        .buttonStyle(DreamPressButtonStyle())
                                     }
-                                    .buttonStyle(DreamPressButtonStyle())
                                 }
-                                Spacer()
                             }
+                            .frame(height: 24)
                         }
 
                         if showCC {
@@ -684,7 +690,7 @@ struct QuickComposeOverlay: View {
                             Image(systemName: "shield.checkered")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(p.faint)
-                            Text("5s Undo Z safety grace before delivery")
+                            Text("5s Undo (Z) grace window before delivery")
                                 .font(DreamFont.sans(11.5))
                                 .foregroundStyle(p.faint)
                         }
@@ -697,7 +703,7 @@ struct QuickComposeOverlay: View {
                             if channel == .outlook {
                                 return toField.contains("@")
                             }
-                            return !selectedTeamsThreadId.isEmpty
+                            return !selectedTeamsThreadId.isEmpty && !controller.isSending(threadId: selectedTeamsThreadId)
                         }()
 
                         Button {

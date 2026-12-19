@@ -96,7 +96,10 @@ struct InboxListView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(DreamPressButtonStyle(scale: 0.94))
-            .help(controller.lastSyncedAt.map { "Last synced \(RelativeTimeFormatter.shortAge(from: $0)) ago (⌘⇧R)" } ?? "Sync workspace (⌘⇧R)")
+            .help(controller.lastSyncedAt.map {
+                let age = RelativeTimeFormatter.shortAge(from: $0)
+                return age == "now" ? "Last synced just now (⌘⇧R)" : "Last synced \(age) ago (⌘⇧R)"
+            } ?? "Sync workspace (⌘⇧R)")
         }
         .frame(height: 52)
         .padding(.horizontal, 20)
@@ -153,7 +156,7 @@ struct InboxListView: View {
                 let summaryParts: [String] = [
                     tCount > 0 ? "\(tCount) Teams" : nil,
                     oCount > 0 ? "\(oCount) Outlook" : nil,
-                    aCount > 0 ? "\(aCount) Agents" : nil
+                    aCount > 0 ? (aCount == 1 ? "1 Agent" : "\(aCount) Agents") : nil
                 ].compactMap { $0 }
                 if !summaryParts.isEmpty {
                     Text(summaryParts.joined(separator: " · "))
@@ -249,7 +252,7 @@ struct InboxListView: View {
             Spacer()
             Button {
                 if controller.m365Auth.configuredURL.isEmpty {
-                    controller.destination = .connections
+                    controller.selectConnectionsView()
                 } else {
                     Task { await controller.signInM365() }
                 }
@@ -534,8 +537,7 @@ struct InboxListView: View {
                     case .teams: controller.selectTeamsView()
                     case .outlook: controller.selectOutlookView()
                     case .orca:
-                        controller.showOnboarding = false
-                        controller.destination = .agents
+                        controller.selectAgentsView()
                     default: break
                     }
                 } label: {
@@ -589,6 +591,7 @@ struct InboxListView: View {
                 Task { await controller.assignThread(row.id, toFolder: folderId) }
             },
             onStartNewFolder: {
+                controller.sidebarCollapsed = false
                 controller.foldersSectionExpanded = true
                 controller.isCreatingFolderInline = true
                 controller.newFolderNameInput = ""
@@ -603,8 +606,18 @@ struct InboxListView: View {
         .draggable(row.id)
     }
 
+    private var hasActiveSearchOrFilter: Bool {
+        !controller.inlineFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || controller.unreadOnlyFilter
+    }
+
     private var emptyState: some View {
-        let isInboxZero = isAllInboxRoot && controller.activeBucket == .needsYou && !controller.inlineFilterActive && controller.m365Auth.signedIn
+        let isInboxZero = isAllInboxRoot
+            && controller.activeBucket == .needsYou
+            && !hasActiveSearchOrFilter
+            && controller.activeSourceFilter == nil
+            && controller.activeScopeFilter == nil
+            && controller.m365Auth.signedIn
         return VStack(spacing: 12) {
             if isInboxZero {
                 CopycatMark(size: 40)
@@ -635,7 +648,7 @@ struct InboxListView: View {
                     }
                     if controller.activeOrcaAttentionCount > 0 {
                         Button("Agents (\(controller.activeOrcaAttentionCount))") {
-                            controller.destination = .agents
+                            controller.selectAgentsView()
                         }
                         .font(DreamFont.sans(12, weight: .medium))
                         .foregroundStyle(p.text)
@@ -655,6 +668,7 @@ struct InboxListView: View {
                     .background(p.primaryButtonBg)
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .buttonStyle(DreamPressButtonStyle())
+                    .help("New message (C / ⌘N)")
                 }
                 .padding(.top, 4)
             } else {
@@ -666,12 +680,31 @@ struct InboxListView: View {
                     .foregroundStyle(p.faint)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 380)
+                if hasActiveSearchOrFilter {
+                    Button("Clear filter") {
+                        controller.inlineFilterQuery = ""
+                        controller.unreadOnlyFilter = false
+                        controller.inlineFilterActive = false
+                        controller.applyLocalFilter()
+                    }
+                    .font(DreamFont.sans(12, weight: .medium))
+                    .foregroundStyle(p.dim)
+                    .padding(.horizontal, 12)
+                    .frame(height: 27)
+                    .background(p.wash)
+                    .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                    .buttonStyle(DreamPressButtonStyle())
+                    .padding(.top, 2)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var emptyTitle: String {
+        if hasActiveSearchOrFilter {
+            return "No matching conversations"
+        }
         if let folder = controller.activeFolder, controller.destination == .inbox {
             return "No conversations labeled \"\(folder.name)\""
         }
@@ -688,6 +721,9 @@ struct InboxListView: View {
     }
 
     private var emptySubtitle: String {
+        if hasActiveSearchOrFilter {
+            return "Try a different keyword or clear the active filter."
+        }
         if controller.activeFolder != nil && controller.destination == .inbox {
             return "Press F on any row, hover and click the tag icon, or drag any conversation onto this label on the left."
         }
@@ -788,10 +824,17 @@ private struct InboxRowView: View {
                                     .font(.system(size: 10))
                                     .foregroundStyle(p.faint)
                             }
-                            let titlePrefix = row.title.trimmingCharacters(in: CharacterSet(charactersIn: "…"))
-                            let titleDuplicatesCol2 = row.title.caseInsensitiveCompare(col2Label) == .orderedSame
+                            let displayTitle: String = {
+                                let dupPrefix = "\(col2Label) · "
+                                if row.title.hasPrefix(dupPrefix) {
+                                    return String(row.title.dropFirst(dupPrefix.count))
+                                }
+                                return row.title
+                            }()
+                            let titlePrefix = displayTitle.trimmingCharacters(in: CharacterSet(charactersIn: "…"))
+                            let titleDuplicatesCol2 = displayTitle.caseInsensitiveCompare(col2Label) == .orderedSame
                             let previewDuplicatesTitle = !titlePrefix.isEmpty && row.preview.hasPrefix(titlePrefix)
-                            if previewDuplicatesTitle || titleDuplicatesCol2 {
+                            if previewDuplicatesTitle || titleDuplicatesCol2 || displayTitle.isEmpty {
                                 Text(row.preview)
                                     .font(DreamFont.sans(13, weight: row.isUnread ? .medium : .regular))
                                     .foregroundColor(row.replyState == .youReplied ? p.dim : p.text)
@@ -799,7 +842,7 @@ private struct InboxRowView: View {
                                     .truncationMode(.tail)
                             } else {
                                 (
-                                    Text(row.title)
+                                    Text(displayTitle)
                                         .font(DreamFont.sans(13, weight: row.isUnread ? .medium : .regular))
                                         .foregroundColor(row.replyState == .youReplied ? p.dim : p.text)
                                     + Text("   ")
@@ -831,7 +874,7 @@ private struct InboxRowView: View {
                         }
                         inlineActionIcon("tag", active: row.folderId != nil, help: "Label (F)", action: onQuickLabel)
                         inlineActionIcon("clock", active: row.snoozeUntil != nil, help: "Snooze (H)", action: onSnooze)
-                        inlineActionIcon(row.isStarred ? "star.fill" : "star", active: row.isStarred, activeColor: Color(hex: 0xD99018), help: "Star (S)", action: onToggleStar)
+                        inlineActionIcon(row.isStarred ? "star.fill" : "star", active: row.isStarred, activeColor: Color(hex: 0xD99018), help: row.isStarred ? "Unstar (S)" : "Star (S)", action: onToggleStar)
                         inlineActionIcon("checkmark", active: false, help: "Mark done (E)", action: onMarkDone)
                         inlineActionIcon("bell.slash", active: false, help: "Mute (L)", action: onMute)
                     }
@@ -930,7 +973,7 @@ private struct InboxRowView: View {
             Button("Quick label… (F)", action: onQuickLabel)
             Button("Snooze until… (H)", action: onSnooze)
             Button(row.isUnread ? "Mark as read (U)" : "Mark as unread (U)", action: onToggleUnread)
-            Button(row.isStarred ? "Remove star" : "Star (S)", action: onToggleStar)
+            Button(row.isStarred ? "Unstar (S)" : "Star (S)", action: onToggleStar)
             Menu("Move to label") {
                 ForEach(folders) { folder in
                     Button {
@@ -952,7 +995,7 @@ private struct InboxRowView: View {
             }
             Divider()
             Button("Mark done (E)", action: onMarkDone)
-            Button("Mute / Later (L)", action: onMute)
+            Button("Mute (L)", action: onMute)
         }
     }
 

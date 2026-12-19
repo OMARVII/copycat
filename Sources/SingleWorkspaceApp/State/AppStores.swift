@@ -147,6 +147,7 @@ public final class WorkspaceController {
     public var outlookReplyAll: Bool = false
     public var composerExpanded: Bool = false
     public var focusComposerToken: Int = 0
+    public var escapeInlineEditToken: Int = 0
     public var agentReplyText: String = ""
     public enum AgentDetailTab: String, CaseIterable, Identifiable, Sendable {
         case chat
@@ -222,6 +223,29 @@ public final class WorkspaceController {
     public var selectedOrcaSessionId: String? = nil
     public var unifiedReplyTargetId: String? = nil
     public var unifiedComposerText: String = ""
+
+    /// Canonical visible reply target for `Agents -> Unified Flow` so the UI "To" pill, Send button,
+    /// `⌘↵` keyboard send, and triage shortcuts NEVER disagree or target a filtered-out hidden agent.
+    public var effectiveUnifiedReplyTargetId: String? {
+        if let id = unifiedReplyTargetId, filteredOrcaSessions.contains(where: { $0.id == id }) {
+            return id
+        }
+        return filteredOrcaSessions.first?.id
+    }
+
+    public enum AgentSendOrigin: Sendable {
+        case agentChat
+        case unifiedFlow
+        case handoff
+    }
+
+    private struct PendingOutboxUndoEntry {
+        let actionId: String
+        let threadId: String
+        let body: String
+        let restoreComposerDraft: Bool
+    }
+    private var pendingOutboxUndoStack: [PendingOutboxUndoEntry] = []
     public var orcaRuntimeConnected: Bool = false
     public var orcaStatusNote: String = "Checking local Orca…"
 
@@ -269,6 +293,8 @@ public final class WorkspaceController {
     private var undoStack: [UndoEntry] = []
     private var knownNotifiedRowStamps: [String: Double] = [:]
     private var didSeedNotificationBaseline: Bool = false
+    private var didBootstrap: Bool = false
+    private let bootDate: Date = Date()
 
     private var toastDismissTask: Task<Void, Never>?
     private var hudDismissTask: Task<Void, Never>?
@@ -301,11 +327,19 @@ public final class WorkspaceController {
     }
 
     public func bootstrap() async {
+        if didBootstrap {
+            isWindowOccluded = false
+            refreshTelemetry()
+            return
+        }
+        didBootstrap = true
+
         if !inMemoryMode {
             try? await database.purgeLegacyDemoData()
             NotificationBridge.shared.configureIfBundled()
             NotificationBridge.shared.onOpenThread = { [weak self] threadId in
-                self?.jumpToThread(id: threadId)
+                guard let self, !self.isOAuthModalVisible else { return }
+                self.jumpToThread(id: threadId)
             }
         }
         discoveredMCPServers = await m365MCP.discoveredLocalServers()
@@ -334,20 +368,23 @@ public final class WorkspaceController {
 
         await orcaTask.value
 
-        // Seed baseline timestamps after local + Orca boot so only genuinely NEW arrivals notify.
+        // Seed Orca + local rows immediately, then wait for initial M365 sync before enabling live alerts
+        // so first-sync arrivals never spam old unread messages, while all subsequent new arrivals DO notify.
         for r in allWorkRows {
             knownNotifiedRowStamps[r.id] = r.updatedAt.timeIntervalSince1970
         }
-        didSeedNotificationBaseline = true
         NotificationBridge.shared.updateDockBadge(count: needsYouCount, enabled: dockBadgeEnabled)
 
-        // Check onboarding only after M365 token restore finishes (non-blocking for main window).
         Task { [weak self] in
             await m365Task.value
             guard let self, !self.inMemoryMode else { return }
-            for r in self.allWorkRows where self.knownNotifiedRowStamps[r.id] == nil {
-                self.knownNotifiedRowStamps[r.id] = r.updatedAt.timeIntervalSince1970
+            for r in self.allWorkRows {
+                self.knownNotifiedRowStamps[r.id] = max(
+                    self.knownNotifiedRowStamps[r.id] ?? 0,
+                    r.updatedAt.timeIntervalSince1970
+                )
             }
+            self.didSeedNotificationBaseline = true
             NotificationBridge.shared.updateDockBadge(count: self.needsYouCount, enabled: self.dockBadgeEnabled)
             let completed = UserDefaults.standard.bool(forKey: Self.onboardingCompletedKey)
             if !completed && !self.m365Auth.signedIn && !self.orcaRuntimeConnected {
@@ -367,6 +404,13 @@ public final class WorkspaceController {
         withAnimation(DreamMotion.snappy) {
             showOnboarding = true
         }
+    }
+
+    /// Pauses only window-scoped tasks when the main window closes (`⌘W`) while keeping
+    /// background sync alive at low-power cadence for the Menu Bar popover & unread badge.
+    public func pauseWindowScopedTasks() {
+        activeTerminalPollTask?.cancel()
+        isWindowOccluded = true
     }
 
     public func stopBackgroundTasks() {
@@ -398,41 +442,69 @@ public final class WorkspaceController {
     }
 
     /// Jumps directly to any thread while preserving the right dedicated workspace (Teams/Outlook/Agents split pane).
+    /// Clears active filters and sets `openThreadId`/`selectedThreadId` synchronously so `ChannelSplitView.onAppear`
+    /// cannot race and hijack selection back to row 0.
     public func jumpToThread(id: String) {
         dismissAllOverlays()
         showOnboarding = false
+        inlineFilterQuery = ""
+        inlineFilterActive = false
+        unreadOnlyFilter = false
+        saveCurrentUnsentDraft()
+
         guard let row = allWorkRows.first(where: { $0.id == id }) else {
-            Task { await openThread(id: id) }
+            openThreadId = id
+            selectedThreadId = id
+            Task { await openThread(id: id, forceLoad: true) }
             return
         }
         switch row.source {
         case .orca:
             destination = .agents
             orcaViewMode = .agentChats
+            if let proj = row.projectName {
+                collapsedProjectNames.remove(proj)
+            }
             selectedOrcaSessionId = row.id
             if !filteredOrcaSessions.contains(where: { $0.id == row.id }) {
                 orcaAgentFilter = .all
             }
-            Task { await openThread(id: row.id) }
+            openThreadId = row.id
+            selectedThreadId = row.id
+            Task { await openThread(id: row.id, forceLoad: true) }
         case .teams:
             destination = .teams
             activeBucket = row.bucket
             selectedFolderId = nil
             starredOnlyFilter = false
+            if row.recipientType == "channel" {
+                collapsedInboxSections.remove("teams-ch")
+            } else if row.channelOrWorkspace != nil {
+                collapsedInboxSections.remove("teams-grp")
+            } else {
+                collapsedInboxSections.remove("teams-dm")
+            }
+            openThreadId = row.id
+            selectedThreadId = row.id
             applyLocalFilter()
-            Task { await openThread(id: row.id) }
+            Task { await openThread(id: row.id, forceLoad: true) }
         case .outlook:
             destination = .outlook
             activeBucket = row.bucket
             selectedFolderId = nil
             starredOnlyFilter = false
+            openThreadId = row.id
+            selectedThreadId = row.id
             applyLocalFilter()
-            Task { await openThread(id: row.id) }
+            Task { await openThread(id: row.id, forceLoad: true) }
         default:
             destination = .inbox
             activeBucket = row.bucket
+            collapsedInboxSections.remove("src-\(row.source.rawValue)")
+            openThreadId = row.id
+            selectedThreadId = row.id
             applyLocalFilter()
-            Task { await openThread(id: row.id) }
+            Task { await openThread(id: row.id, forceLoad: true) }
         }
     }
 
@@ -513,6 +585,7 @@ public final class WorkspaceController {
         starredOnlyFilter = false
         inlineFilterQuery = ""
         inlineFilterActive = false
+        unreadOnlyFilter = false
         selectedRowIndex = 0
         closeThread()
         applyLocalFilter()
@@ -524,6 +597,9 @@ public final class WorkspaceController {
         destination = .inbox
         selectedFolderId = nil
         starredOnlyFilter = true
+        inlineFilterQuery = ""
+        inlineFilterActive = false
+        unreadOnlyFilter = false
         selectedRowIndex = 0
         closeThread()
         applyLocalFilter()
@@ -535,9 +611,35 @@ public final class WorkspaceController {
         destination = .inbox
         selectedFolderId = folderId
         starredOnlyFilter = false
+        inlineFilterQuery = ""
+        inlineFilterActive = false
+        unreadOnlyFilter = false
         selectedRowIndex = 0
         closeThread()
         applyLocalFilter()
+    }
+
+    public func selectAgentsView() {
+        dismissAllOverlays()
+        showOnboarding = false
+        if destination != .agents {
+            closeThread()
+        }
+        destination = .agents
+    }
+
+    public func selectConnectionsView() {
+        dismissAllOverlays()
+        showOnboarding = false
+        closeThread()
+        destination = .connections
+    }
+
+    public func selectSettingsView() {
+        dismissAllOverlays()
+        showOnboarding = false
+        closeThread()
+        destination = .settings
     }
 
     @discardableResult
@@ -550,7 +652,7 @@ public final class WorkspaceController {
         isCreatingFolderInline = false
         newFolderNameInput = ""
         await reloadAll()
-        showToast(ToastPayload(message: "Created folder \"\(trimmed)\""))
+        showToast(ToastPayload(message: "Created label \"\(trimmed)\""))
         return folder
     }
 
@@ -568,14 +670,14 @@ public final class WorkspaceController {
     }
 
     public func deleteFolder(id: String) async {
-        let name = folders.first(where: { $0.id == id })?.name ?? "folder"
+        let name = folders.first(where: { $0.id == id })?.name ?? "label"
         try? await database.deleteFolder(id: id)
         if selectedFolderId == id {
             selectedFolderId = nil
         }
         invalidateDetailCache()
         await reloadAll()
-        showToast(ToastPayload(message: "Removed folder \"\(name)\" · threads kept in Inbox"))
+        showToast(ToastPayload(message: "Deleted label \"\(name)\" · threads kept in Inbox"))
     }
 
     public func assignThread(_ threadId: String, toFolder folderId: String?) async {
@@ -592,9 +694,9 @@ public final class WorkspaceController {
         }
         applyLocalFilter()
         if let folderId, let fname = folderName(for: folderId) {
-            showToast(ToastPayload(message: "Moved to \"\(fname)\""))
+            showToast(ToastPayload(message: "Labeled \"\(fname)\""))
         } else {
-            showToast(ToastPayload(message: "Removed from folder"))
+            showToast(ToastPayload(message: "Removed label"))
         }
     }
 
@@ -648,7 +750,7 @@ public final class WorkspaceController {
             return nil
         case .agents:
             if orcaViewMode == .unifiedFlow {
-                return unifiedReplyTargetId ?? filteredOrcaSessions.first?.id
+                return effectiveUnifiedReplyTargetId
             }
             return selectedOrcaSessionId ?? activeThread?.id
         case .inbox, .teams, .outlook:
@@ -707,6 +809,7 @@ public final class WorkspaceController {
         activeSourceFilter = nil
         inlineFilterQuery = ""
         inlineFilterActive = false
+        unreadOnlyFilter = false
         selectedRowIndex = 0
         closeThread()
         applyLocalFilter()
@@ -722,6 +825,7 @@ public final class WorkspaceController {
         activeSourceFilter = nil
         inlineFilterQuery = ""
         inlineFilterActive = false
+        unreadOnlyFilter = false
         selectedRowIndex = 0
         closeThread()
         applyLocalFilter()
@@ -758,20 +862,34 @@ public final class WorkspaceController {
         } else {
             collapsedInboxSections.insert(key)
         }
+        let ordered = visibleOrderedRows
+        if let cur = selectedThreadId, let idx = ordered.firstIndex(where: { $0.id == cur }) {
+            selectedRowIndex = idx
+        } else {
+            selectedRowIndex = 0
+            selectedThreadId = ordered.first?.id
+        }
+        if isSplitChannelDestination {
+            ensureSplitSelection()
+        }
     }
 
     /// Canonical row order matching visual sections in All Inbox (`By Source`) and Teams (`DMs · Group Chats · Channels`),
-    /// skipping rows inside collapsed sections so J/K stepping always matches screen order.
+    /// honoring collapsed sections ONLY when >1 non-empty section exists (matching `InboxListView` & `ChannelSplitView` verbatim).
     public var visibleOrderedRows: [InboxRowSummary] {
         guard !rows.isEmpty else { return [] }
         let isCustomCollection = destination == .inbox && (starredOnlyFilter || selectedFolderId != nil)
         if destination == .inbox && !isCustomCollection && inboxGroupingMode == .bySource && activeSourceFilter == nil {
             let order: [SourceKind] = [.teams, .outlook, .orca, .whatsapp, .gmail]
+            let nonEmpty = order.compactMap { src -> (String, [InboxRowSummary])? in
+                let list = rows.filter { $0.source == src }
+                return list.isEmpty ? nil : ("src-\(src.rawValue)", list)
+            }
+            let allowCollapse = nonEmpty.count > 1
             var out: [InboxRowSummary] = []
-            for src in order {
-                let secId = "src-\(src.rawValue)"
-                if collapsedInboxSections.contains(secId) { continue }
-                out.append(contentsOf: rows.filter { $0.source == src })
+            for (secId, list) in nonEmpty {
+                if allowCollapse && collapsedInboxSections.contains(secId) { continue }
+                out.append(contentsOf: list)
             }
             return out
         }
@@ -779,10 +897,17 @@ public final class WorkspaceController {
             let dms = rows.filter { $0.recipientType != "channel" && $0.channelOrWorkspace == nil }
             let groups = rows.filter { $0.recipientType != "channel" && $0.channelOrWorkspace != nil }
             let channels = rows.filter { $0.recipientType == "channel" }
+            let sections: [(String, [InboxRowSummary])] = [
+                ("teams-dm", dms),
+                ("teams-grp", groups),
+                ("teams-ch", channels)
+            ].filter { !$0.1.isEmpty }
+            let allowCollapse = sections.count > 1
             var out: [InboxRowSummary] = []
-            if !collapsedInboxSections.contains("teams-dm") { out.append(contentsOf: dms) }
-            if !collapsedInboxSections.contains("teams-grp") { out.append(contentsOf: groups) }
-            if !collapsedInboxSections.contains("teams-ch") { out.append(contentsOf: channels) }
+            for (secId, list) in sections {
+                if allowCollapse && collapsedInboxSections.contains(secId) { continue }
+                out.append(contentsOf: list)
+            }
             return out
         }
         return rows
@@ -858,10 +983,11 @@ public final class WorkspaceController {
 
     public func dispatchHandoffToAgent(humanThread: ThreadDetail, agentThreadId: String, prompt: String) async {
         closeAgentHandoff()
+        let delivered = await sendAgentReply(threadId: agentThreadId, text: prompt, origin: .handoff)
+        guard delivered else { return }
         try? await database.linkThreads(humanThreadId: humanThread.id, agentThreadId: agentThreadId)
         invalidateDetailCache(id: humanThread.id)
         invalidateDetailCache(id: agentThreadId)
-        await sendAgentReply(threadId: agentThreadId, text: prompt)
         await reloadAll()
         if let refreshed = try? await database.fetchThreadDetail(id: humanThread.id), openThreadId == humanThread.id {
             cacheDetail(refreshed)
@@ -939,8 +1065,9 @@ public final class WorkspaceController {
         let targetLabel = to.first ?? "Recipient"
         let mcp = self.m365MCP
         showKeyHUD("⌘↵", "Sending in 5s")
+        let mailTempId = "compose-mail-\(UUID().uuidString)"
         if let action = try? await outboxEngine.enqueue(
-            threadId: "compose-mail-\(UUID().uuidString)",
+            threadId: mailTempId,
             source: .outlook,
             targetLabel: targetLabel,
             body: body,
@@ -948,8 +1075,9 @@ public final class WorkspaceController {
             performDelivery: { _ in
                 await mcp.sendNewOutlookMail(to: to, cc: cc, subject: subject, body: body)
             },
-            onResult: { [weak self] _, result in
+            onResult: { [weak self] completedAction, result in
                 await MainActor.run {
+                    self?.pendingOutboxUndoStack.removeAll { $0.actionId == completedAction.id }
                     self?.showToast(ToastPayload(message: result.delivered ? result.message : "Not sent: \(result.message)", isError: !result.delivered))
                     if result.delivered {
                         Task { await self?.syncM365(silent: true) }
@@ -957,15 +1085,21 @@ public final class WorkspaceController {
                 }
             }
         ) {
+            pendingOutboxUndoStack.append(PendingOutboxUndoEntry(
+                actionId: action.id,
+                threadId: mailTempId,
+                body: body,
+                restoreComposerDraft: false
+            ))
             showToast(ToastPayload(message: "Sending email to \(targetLabel) in 5s…", isPendingOutbox: true, undoActionId: action.id))
         }
     }
 
+    /// Sends a Teams message directly from Quick Compose (`C`) WITHOUT opening/hijacking `activeThread`,
+    /// blanking split panes in Outlook/Agents, or overwriting any existing unsent draft for that chat.
     public func sendComposedTeamsMessage(threadId: String, text: String) async {
-        guard allWorkRows.contains(where: { $0.id == threadId }) else { return }
-        await openThread(id: threadId)
-        draftText = text
-        await sendHumanReply()
+        guard let detail = try? await database.fetchThreadDetail(id: threadId) else { return }
+        await enqueueHumanReply(thread: detail, text: text, replyAll: false, clearComposerDraft: false)
     }
 
     // MARK: - Teams Channels Subscription
@@ -1028,7 +1162,8 @@ public final class WorkspaceController {
         }
         if let fname = folderName(for: folderId) {
             let extra = backfilled > 0 ? " (+\(backfilled) matching)" : ""
-            showToast(ToastPayload(message: "Labeled \"\(fname)\"\(extra) · auto-labeling future \(candidate.displayLabel)"))
+            let preposition = candidate.matchKind == "sender" ? "messages from" : "messages in"
+            showToast(ToastPayload(message: "Labeled \"\(fname)\"\(extra) · auto-labeling future \(preposition) \(candidate.displayLabel)"))
         }
     }
 
@@ -1127,6 +1262,15 @@ public final class WorkspaceController {
            !filteredOrcaSessions.contains(where: { $0.id == selected }) {
             selectedOrcaSessionId = filteredOrcaSessions.first?.id
         }
+        if selectedOrcaSessionId == nil && destination == .agents && orcaViewMode == .agentChats {
+            closeThread()
+        }
+        if let target = unifiedReplyTargetId,
+           !filteredOrcaSessions.contains(where: { $0.id == target }) {
+            unifiedReplyTargetId = filteredOrcaSessions.first?.id
+        } else if unifiedReplyTargetId == nil {
+            unifiedReplyTargetId = filteredOrcaSessions.first?.id
+        }
     }
 
     public func toggleProjectCollapsed(_ projectName: String) {
@@ -1179,6 +1323,15 @@ public final class WorkspaceController {
         if fetchedFolderRules != folderRules { folderRules = fetchedFolderRules }
 
         applyLocalFilter()
+
+        // Keep currently open thread detail fresh after sync, undo, snooze, star, label, or triage mutations.
+        if let openId = openThreadId,
+           let refreshed = try? await database.fetchThreadDetail(id: openId),
+           refreshed != activeThread {
+            cacheDetail(refreshed)
+            activeThread = refreshed
+        }
+
         NotificationBridge.shared.updateDockBadge(count: needsYouCount, enabled: dockBadgeEnabled)
 
         if didSeedNotificationBaseline && !inMemoryMode {
@@ -1190,12 +1343,20 @@ public final class WorkspaceController {
     }
 
     private func notifyNewHighSignalRows(_ rows: [InboxRowSummary]) {
+        let freshArrivalCutoff = bootDate.addingTimeInterval(-300)
         for row in rows {
             let stamp = row.updatedAt.timeIntervalSince1970
             let prev = knownNotifiedRowStamps[row.id]
             knownNotifiedRowStamps[row.id] = max(prev ?? 0, stamp)
-            guard let prev else { continue }
-            guard stamp > prev + 1.0 else { continue }
+
+            let isGenuineNewArrival: Bool
+            if let prev {
+                isGenuineNewArrival = stamp > prev + 1.0
+            } else {
+                // Brand-new Outlook email ID, new Teams chat, or newly spawned blocked Orca agent
+                isGenuineNewArrival = row.updatedAt > freshArrivalCutoff
+            }
+            guard isGenuineNewArrival else { continue }
 
             let isHighSignal = (row.bucket == .needsYou && row.replyState == .needsYourReply && row.isUnread)
                 || (row.source == .orca && row.agentState == .blocked)
@@ -1258,10 +1419,16 @@ public final class WorkspaceController {
         }
     }
 
-    public func openThread(id: String) async {
-        let isSwitchingThread = (openThreadId != id)
-        if isSwitchingThread {
+    public func openThread(id: String, forceLoad: Bool = false) async {
+        if !forceLoad && openThreadId == id && activeThread?.id == id {
+            return
+        }
+        if openThreadId != id {
             saveCurrentUnsentDraft()
+        }
+        // Reset per-agent inspector tabs & git diff whenever switching to a different active thread
+        // (even when `jumpToThread` pre-set `openThreadId = id` synchronously before calling `openThread`).
+        if activeThread?.id != id {
             activeAgentTab = .chat
             activeWorktreeDiff = nil
             selectedDiffFilePath = nil
@@ -1286,6 +1453,8 @@ public final class WorkspaceController {
         let wasUnread = allWorkRows.first(where: { $0.id == id })?.isUnread ?? false
         try? await database.markRead(threadId: id)
         guard let detail = try? await database.fetchThreadDetail(id: id) else { return }
+        // Stale-load guard: if the user switched threads or pressed Esc during the async read, discard stale result.
+        guard openThreadId == id else { return }
 
         cacheDetail(detail)
         activeThread = detail
@@ -1378,10 +1547,12 @@ public final class WorkspaceController {
                 try? await Task.sleep(nanoseconds: 3_500_000_000)
                 guard !Task.isCancelled, let self else { break }
                 let shouldPoll = await MainActor.run {
-                    self.openThreadId == threadId
-                        && self.showRawTerminal
+                    self.destination == .agents
+                        && self.orcaViewMode == .agentChats
+                        && self.openThreadId == threadId
+                        && (self.showRawTerminal || self.activeAgentTab == .terminal)
                         && !self.isWindowOccluded
-                        && self.activeThread?.summary.agentState == .working
+                        && (self.activeThread?.summary.agentState == .working || self.activeThread?.summary.replyState == .working)
                 }
                 guard shouldPoll else { break }
                 if let tail = await self.orcaBridge.readTerminal(handle: handle, limit: 80) {
@@ -1450,6 +1621,9 @@ public final class WorkspaceController {
         guard !ordered.isEmpty else { return }
         let currentIdx = selectedThreadId.flatMap { id in ordered.firstIndex(where: { $0.id == id }) } ?? selectedRowIndex
         let next = max(0, min(ordered.count - 1, currentIdx + delta))
+        if next == currentIdx && selectedThreadId == ordered[next].id {
+            return
+        }
         selectedRowIndex = next
         selectedThreadId = ordered[next].id
         if openThreadId != nil || isSplitChannelDestination {
@@ -1468,9 +1642,12 @@ public final class WorkspaceController {
         }
         guard !visibleList.isEmpty else { return }
 
-        let currentId = orcaViewMode == .agentChats ? selectedOrcaSessionId : unifiedReplyTargetId
+        let currentId = orcaViewMode == .agentChats ? selectedOrcaSessionId : effectiveUnifiedReplyTargetId
         let currentIdx = visibleList.firstIndex(where: { $0.id == currentId }) ?? 0
         let nextIdx = max(0, min(visibleList.count - 1, currentIdx + delta))
+        if nextIdx == currentIdx && currentId == visibleList[nextIdx].id {
+            return
+        }
         let nextSession = visibleList[nextIdx]
 
         if orcaViewMode == .agentChats {
@@ -1546,15 +1723,33 @@ public final class WorkspaceController {
 
     public func sendHumanReply() async {
         guard let thread = activeThread else { return }
-        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let useReplyAll = outlookReplyAll
+        await enqueueHumanReply(thread: thread, text: draftText, replyAll: useReplyAll, clearComposerDraft: true)
+    }
+
+    private func enqueueHumanReply(
+        thread: ThreadDetail,
+        text: String,
+        replyAll: Bool,
+        clearComposerDraft: Bool
+    ) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // Synchronous per-thread reentrancy lock BEFORE any await prevents double-send on rapid ⌘↵ / double-click.
+        guard !sendingThreadIds.contains(thread.id) else {
+            showToast(ToastPayload(message: "A message is already sending to this conversation", isError: true))
+            return
+        }
+        sendingThreadIds.insert(thread.id)
 
         if thread.summary.source == .teams || thread.summary.source == .outlook {
             guard await m365MCP.isSignedIn() else {
+                sendingThreadIds.remove(thread.id)
                 showToast(ToastPayload(message: "Sign in to Microsoft 365 in Connections to send", isError: true))
                 return
             }
             guard let extId = thread.summary.externalId, !extId.isEmpty else {
+                sendingThreadIds.remove(thread.id)
                 showToast(ToastPayload(message: "Missing external conversation ID — refresh sync first", isError: true))
                 return
             }
@@ -1563,13 +1758,13 @@ public final class WorkspaceController {
         let targetLabel = thread.summary.channelOrWorkspace ?? thread.summary.senderName
         let original = thread.draftedReply
         let threadSummary = thread.summary
-        let useReplyAll = outlookReplyAll
         let mcp = self.m365MCP
 
-        draftText = ""
-        outlookReplyAll = false
-        unsentDrafts.removeValue(forKey: thread.id)
-        sendingThreadIds.insert(thread.id)
+        if clearComposerDraft {
+            draftText = ""
+            outlookReplyAll = false
+            unsentDrafts.removeValue(forKey: thread.id)
+        }
         showKeyHUD("⌘↵", "Sending in 5s")
 
         if let action = try? await outboxEngine.enqueue(
@@ -1604,15 +1799,16 @@ public final class WorkspaceController {
                     return await mcp.replyToOutlookMail(
                         messageId: threadSummary.externalId ?? "",
                         comment: trimmed,
-                        replyAll: useReplyAll
+                        replyAll: replyAll
                     )
                 default:
                     return ExternalDeliveryResult(delivered: false, message: "\(threadSummary.source.fullConnectorName) sending is not yet connected")
                 }
             },
-            onResult: { [weak self] _, result in
+            onResult: { [weak self] completedAction, result in
                 await MainActor.run {
                     guard let self else { return }
+                    self.pendingOutboxUndoStack.removeAll { $0.actionId == completedAction.id }
                     self.sendingThreadIds.remove(threadSummary.id)
                     if result.delivered {
                         Task {
@@ -1632,44 +1828,70 @@ public final class WorkspaceController {
                                 preview: "You: \(trimmed)"
                             )
                             self.invalidateDetailCache(id: threadSummary.id)
-                            if let refreshed = try? await self.database.fetchThreadDetail(id: threadSummary.id) {
-                                self.cacheDetail(refreshed)
-                                if self.openThreadId == threadSummary.id {
-                                    self.activeThread = refreshed
-                                }
-                            }
                             self.clearedTodayCount += 1
                             await self.reloadAll()
                             self.showToast(ToastPayload(message: result.message))
                         }
                     } else {
-                        if self.openThreadId == threadSummary.id && self.draftText.isEmpty {
-                            self.draftText = trimmed
+                        if clearComposerDraft {
+                            if self.openThreadId == threadSummary.id && self.draftText.isEmpty {
+                                self.draftText = trimmed
+                            } else if self.unsentDrafts[threadSummary.id] == nil {
+                                self.unsentDrafts[threadSummary.id] = trimmed
+                            }
                         }
                         self.showToast(ToastPayload(message: "Not sent: \(result.message)", isError: true))
                     }
                 }
             }
         ) {
+            pendingOutboxUndoStack.append(PendingOutboxUndoEntry(
+                actionId: action.id,
+                threadId: thread.id,
+                body: trimmed,
+                restoreComposerDraft: clearComposerDraft
+            ))
             showToast(ToastPayload(
                 message: "Sending to \(targetLabel) in 5s…",
                 isPendingOutbox: true,
                 undoActionId: action.id
             ))
+        } else {
+            sendingThreadIds.remove(thread.id)
+            if clearComposerDraft && openThreadId == thread.id && draftText.isEmpty {
+                draftText = trimmed
+            }
+            showToast(ToastPayload(message: "Could not enqueue reply", isError: true))
         }
     }
 
-    public func sendAgentReply(threadId: String, text: String) async {
+    @discardableResult
+    public func sendAgentReply(threadId: String, text: String, origin: AgentSendOrigin = .agentChat) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        guard let detail = try? await database.fetchThreadDetail(id: threadId) else { return }
+        guard !trimmed.isEmpty else { return false }
+        guard !sendingThreadIds.contains(threadId) else {
+            showToast(ToastPayload(message: "Already sending a prompt to this agent", isError: true))
+            return false
+        }
+        sendingThreadIds.insert(threadId)
+
+        guard let detail = try? await database.fetchThreadDetail(id: threadId) else {
+            sendingThreadIds.remove(threadId)
+            return false
+        }
 
         let sessionLabel = detail.summary.title
-        agentReplyText = ""
-        unifiedComposerText = ""
-        unsentDrafts.removeValue(forKey: threadId)
-        composerExpanded = false
-        sendingThreadIds.insert(threadId)
+        switch origin {
+        case .agentChat:
+            agentReplyText = ""
+            unsentDrafts.removeValue(forKey: threadId)
+            composerExpanded = false
+        case .unifiedFlow:
+            unifiedComposerText = ""
+            composerExpanded = false
+        case .handoff:
+            break
+        }
 
         let result = await orcaBridge.sendReply(
             terminalHandle: detail.summary.orcaTerminalId,
@@ -1698,26 +1920,34 @@ public final class WorkspaceController {
             showKeyHUD("⌘↵", "Sent to \(sessionLabel)")
             showToast(ToastPayload(message: result.message))
 
-            if let refreshed = try? await database.fetchThreadDetail(id: threadId) {
-                cacheDetail(refreshed)
-                if openThreadId == threadId {
-                    activeThread = refreshed
-                    if let handle = refreshed.summary.orcaTerminalId {
-                        showRawTerminal = true
-                        startLiveTerminalPolling(threadId: threadId, handle: handle)
-                    }
-                }
-            }
             await reloadAll()
+            if openThreadId == threadId, let handle = activeThread?.summary.orcaTerminalId {
+                showRawTerminal = true
+                startLiveTerminalPolling(threadId: threadId, handle: handle)
+            }
 
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 await self?.syncOrcaLive(silent: true)
             }
+            return true
         } else {
-            agentReplyText = trimmed
-            unifiedComposerText = trimmed
+            switch origin {
+            case .agentChat:
+                if openThreadId == threadId && agentReplyText.isEmpty {
+                    agentReplyText = trimmed
+                } else if unsentDrafts[threadId] == nil {
+                    unsentDrafts[threadId] = trimmed
+                }
+            case .unifiedFlow:
+                if unifiedComposerText.isEmpty {
+                    unifiedComposerText = trimmed
+                }
+            case .handoff:
+                break
+            }
             showToast(ToastPayload(message: "Not sent: \(result.message)", isError: true))
+            return false
         }
     }
 
@@ -1742,13 +1972,29 @@ public final class WorkspaceController {
     }
 
     public func undoLastAction() async {
-        // 1. Prioritize cancelling an in-flight 5-second Outbox send!
-        if let actionId = activeToast?.undoActionId {
-            showKeyHUD("Z", "Undo")
-            let cancelled = await outboxEngine.cancel(actionId: actionId)
-            sendingThreadIds.removeAll()
-            showToast(ToastPayload(message: cancelled ? "Cancelled before sending" : "Already dispatched"))
-            return
+        // 1. Prioritize cancelling the latest in-flight 5-second Outbox send (survives toast overwrites & restores draft!)
+        if let pending = pendingOutboxUndoStack.popLast() {
+            let cancelled = await outboxEngine.cancel(actionId: pending.actionId)
+            if cancelled {
+                sendingThreadIds.remove(pending.threadId)
+                showKeyHUD("Z", "Undo")
+                if pending.restoreComposerDraft {
+                    if openThreadId == pending.threadId && draftText.isEmpty {
+                        draftText = pending.body
+                    } else {
+                        unsentDrafts[pending.threadId] = pending.body
+                    }
+                    showToast(ToastPayload(message: "Cancelled before sending · draft restored"))
+                } else {
+                    showToast(ToastPayload(message: "Cancelled before sending"))
+                }
+                return
+            } else {
+                // Outbox grace timer already elapsed and HTTP dispatch is in flight;
+                // keep `sendingThreadIds` locked until `onResult` completes and NEVER silently undo an older triage action.
+                showToast(ToastPayload(message: "Already dispatched"))
+                return
+            }
         }
 
         // 2. Otherwise pop from persistent 20-item Undo Stack (works even after toast fades!)
@@ -1818,7 +2064,9 @@ public final class WorkspaceController {
             }
 
             let workingCount = snapshot.sessions.filter { $0.state == .working }.count
-            let note = "\(snapshot.projects.count) projects · \(snapshot.sessions.count) live sessions" + (workingCount > 0 ? " (\(workingCount) working)" : "")
+            let projWord = snapshot.projects.count == 1 ? "project" : "projects"
+            let sessWord = snapshot.sessions.count == 1 ? "live session" : "live sessions"
+            let note = "\(snapshot.projects.count) \(projWord) · \(snapshot.sessions.count) \(sessWord)" + (workingCount > 0 ? " (\(workingCount) working)" : "")
             orcaStatusNote = note
 
             await connectorRegistry.updateHealth(ConnectorHealth(
@@ -1852,8 +2100,9 @@ public final class WorkspaceController {
         }
 
         if !silent {
+            let sessWord = snapshot.sessions.count == 1 ? "Orca session" : "Orca sessions"
             showToast(ToastPayload(
-                message: snapshot.runtimeRunning ? "Synced \(snapshot.sessions.count) Orca sessions" : orcaStatusNote,
+                message: snapshot.runtimeRunning ? "Synced \(snapshot.sessions.count) \(sessWord)" : orcaStatusNote,
                 isError: !snapshot.runtimeRunning
             ))
         }
@@ -1962,6 +2211,10 @@ public final class WorkspaceController {
         case .terminal:
             showRawTerminal = true
             Task { await loadTerminalOutputIfNeeded(for: thread) }
+            if (thread.summary.agentState == .working || thread.summary.replyState == .working),
+               let handle = thread.summary.orcaTerminalId {
+                startLiveTerminalPolling(threadId: thread.id, handle: handle)
+            }
         }
     }
 
@@ -2013,14 +2266,21 @@ public final class WorkspaceController {
     }
 
     public func updateWorktreeStatus(threadId: String, worktreeId: String, status: OrcaWorkspaceStatus) async {
+        let prevStatus = allWorkRows.first(where: { $0.id == threadId })?.workspaceStatus
         try? await database.updateOrcaWorktreeMetadata(worktreeId: worktreeId, workspaceStatus: status.rawValue, comment: nil)
-        invalidateDetailCache(id: threadId)
+        invalidateWorktreeCaches(worktreeId: worktreeId)
         await reloadAll()
-        if let refreshed = try? await database.fetchThreadDetail(id: threadId), openThreadId == threadId {
-            cacheDetail(refreshed)
-            activeThread = refreshed
-        }
         let res = await orcaBridge.setWorktreeMetadata(worktreeId: worktreeId, workspaceStatus: status.rawValue)
+        if !res.delivered {
+            try? await database.updateOrcaWorktreeMetadata(
+                worktreeId: worktreeId,
+                workspaceStatus: prevStatus,
+                comment: nil,
+                clearStatus: prevStatus == nil
+            )
+            invalidateWorktreeCaches(worktreeId: worktreeId)
+            await reloadAll()
+        }
         showToast(ToastPayload(
             message: res.delivered ? "Status set to \(status.label) in Orca" : res.message,
             isError: !res.delivered
@@ -2028,19 +2288,37 @@ public final class WorkspaceController {
     }
 
     public func updateWorktreeComment(threadId: String, worktreeId: String, comment: String) async {
+        let prevComment = allWorkRows.first(where: { $0.id == threadId })?.worktreeComment
         let trimmed = comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        try? await database.updateOrcaWorktreeMetadata(worktreeId: worktreeId, workspaceStatus: nil, comment: trimmed)
-        invalidateDetailCache(id: threadId)
+        try? await database.updateOrcaWorktreeMetadata(
+            worktreeId: worktreeId,
+            workspaceStatus: nil,
+            comment: trimmed,
+            clearComment: trimmed.isEmpty
+        )
+        invalidateWorktreeCaches(worktreeId: worktreeId)
         await reloadAll()
-        if let refreshed = try? await database.fetchThreadDetail(id: threadId), openThreadId == threadId {
-            cacheDetail(refreshed)
-            activeThread = refreshed
-        }
         let res = await orcaBridge.setWorktreeMetadata(worktreeId: worktreeId, comment: trimmed)
+        if !res.delivered {
+            try? await database.updateOrcaWorktreeMetadata(
+                worktreeId: worktreeId,
+                workspaceStatus: nil,
+                comment: prevComment,
+                clearComment: prevComment == nil
+            )
+            invalidateWorktreeCaches(worktreeId: worktreeId)
+            await reloadAll()
+        }
         showToast(ToastPayload(
-            message: res.delivered ? "Saved checkpoint comment in Orca" : res.message,
+            message: res.delivered ? (trimmed.isEmpty ? "Cleared checkpoint note in Orca" : "Saved checkpoint note in Orca") : res.message,
             isError: !res.delivered
         ))
+    }
+
+    private func invalidateWorktreeCaches(worktreeId: String) {
+        for row in allWorkRows where row.orcaWorkspaceId == worktreeId {
+            invalidateDetailCache(id: row.id)
+        }
     }
 
     public func openNewAgentModal() {
@@ -2066,22 +2344,30 @@ public final class WorkspaceController {
     ) async {
         closeNewAgentModal()
         closeAgentHandoff()
-        let res = await orcaBridge.createWorktreeAgent(
+        let created = await orcaBridge.createWorktreeAgent(
             repoId: repoId,
             name: name,
             agent: agent,
             prompt: prompt,
             comment: comment
         )
-        showToast(ToastPayload(message: res.message, isError: !res.delivered))
-        if res.delivered {
+        showToast(ToastPayload(message: created.result.message, isError: !created.result.delivered))
+        if created.result.delivered {
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 await self?.syncOrcaLive(silent: true)
                 if let humanId = linkedHumanThreadId,
                    let self,
-                   let newest = self.orcaSessions.first(where: { $0.title.localizedCaseInsensitiveContains(name) || ($0.branchName?.localizedCaseInsensitiveContains(name) ?? false) }) {
+                   let newest = self.orcaSessions.first(where: { row in
+                       if let wtId = created.worktreeId, !wtId.isEmpty, row.orcaWorkspaceId == wtId {
+                           return true
+                       }
+                       return row.title.localizedCaseInsensitiveContains(created.slug)
+                           || (row.branchName?.localizedCaseInsensitiveContains(created.slug) ?? false)
+                   }) {
                     try? await self.database.linkThreads(humanThreadId: humanId, agentThreadId: newest.id)
+                    self.invalidateDetailCache(id: humanId)
+                    self.invalidateDetailCache(id: newest.id)
                     await self.reloadAll()
                 }
             }
@@ -2148,10 +2434,14 @@ public final class WorkspaceController {
     }
 
     public func saveMCPEndpointURL(_ rawURL: String, serverName: String? = nil) async -> Bool {
+        let wasSignedIn = m365Auth.signedIn
         do {
             try await m365MCP.setEndpointURL(rawURL, serverName: serverName)
             m365Auth = await m365MCP.authStatus()
             mcpServerURLInput = m365Auth.configuredURL
+            if wasSignedIn && !m365Auth.signedIn {
+                await clearLocalM365State(subtitle: "Endpoint changed · sign in to sync")
+            }
             return true
         } catch {
             showToast(ToastPayload(message: error.localizedDescription, isError: true))
@@ -2166,7 +2456,7 @@ public final class WorkspaceController {
 
         let targetURL = mcpServerURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if targetURL.isEmpty {
-            destination = .connections
+            selectConnectionsView()
             showToast(ToastPayload(message: "Select or paste your MCP server URL first", isError: true))
             return
         }
@@ -2190,7 +2480,17 @@ public final class WorkspaceController {
                 self.isOAuthModalVisible = false
                 self.pendingOAuthURL = nil
                 self.showToast(ToastPayload(message: "Signed in as \(profile.displayName) — syncing Teams & Outlook…"))
+                // Re-seed notification baseline across the first post-sign-in sync so initial history doesn't burst alerts.
+                let wasSeeded = self.didSeedNotificationBaseline
+                self.didSeedNotificationBaseline = false
                 await self.syncM365(silent: false)
+                for r in self.allWorkRows {
+                    self.knownNotifiedRowStamps[r.id] = max(
+                        self.knownNotifiedRowStamps[r.id] ?? 0,
+                        r.updatedAt.timeIntervalSince1970
+                    )
+                }
+                self.didSeedNotificationBaseline = wasSeeded || true
             } catch is CancellationError {
                 self.isSigningInM365 = false
                 self.isOAuthModalVisible = false
@@ -2229,19 +2529,28 @@ public final class WorkspaceController {
 
     public func signOutM365() async {
         await m365MCP.signOut()
+        await clearLocalM365State(subtitle: "Signed out")
+        showToast(ToastPayload(message: "Signed out · local Microsoft 365 cache cleared"))
+    }
+
+    private func clearLocalM365State(subtitle: String) async {
         try? await database.purgeSource(.teams)
         try? await database.purgeSource(.outlook)
         invalidateDetailCache()
+        upcomingEvents = []
+        knownContacts = []
+        availableTeamsChannels = []
+        subscribedChannelIds = []
+        knownNotifiedRowStamps = knownNotifiedRowStamps.filter { !$0.key.hasPrefix("teams-") && !$0.key.hasPrefix("outlook-") }
         m365Auth = await m365MCP.authStatus()
         await connectorRegistry.updateHealth(ConnectorHealth(
-            source: .teams, enabled: false, state: .disconnected, subtitle: "Signed out"
+            source: .teams, enabled: false, state: .disconnected, subtitle: subtitle
         ))
         await connectorRegistry.updateHealth(ConnectorHealth(
-            source: .outlook, enabled: false, state: .disconnected, subtitle: "Signed out"
+            source: .outlook, enabled: false, state: .disconnected, subtitle: subtitle
         ))
         closeThread()
         await reloadAll()
-        showToast(ToastPayload(message: "Signed out · local Microsoft 365 cache cleared"))
     }
 
     public func syncM365(silent: Bool = false) async {
@@ -2260,7 +2569,11 @@ public final class WorkspaceController {
             let teamsProcessed = applyFolderRules(fRules, to: applyRules(rules, to: result.teamsThreads))
             let outlookProcessed = applyFolderRules(fRules, to: applyRules(rules, to: result.outlookThreads))
 
-            try? await database.upsertThreads(teamsProcessed, preserveUserBucket: true, pruneSource: .teams)
+            try? await database.upsertThreads(
+                teamsProcessed,
+                preserveUserBucket: true,
+                pruneSource: result.hadPartialTeamsError ? nil : .teams
+            )
             try? await database.upsertThreads(outlookProcessed, preserveUserBucket: true, pruneSource: .outlook)
             invalidateDetailCache()
 
@@ -2268,11 +2581,13 @@ public final class WorkspaceController {
             lastSyncedAt = now
             subscribedChannelIds = await m365MCP.subscribedChannelIds()
             upcomingEvents = await m365MCP.fetchTodayEvents()
+            let teamsUnit = teamsProcessed.count == 1 ? "conversation" : "chats & channels"
+            let mailUnit = outlookProcessed.count == 1 ? "recent email" : "recent emails"
             await connectorRegistry.updateHealth(ConnectorHealth(
                 source: .teams,
                 enabled: true,
                 state: .live,
-                subtitle: "\(result.profile.email) · \(teamsProcessed.count) chats & channels",
+                subtitle: "\(result.profile.email) · \(teamsProcessed.count) \(teamsUnit)",
                 lastSyncedAt: now,
                 itemCount: teamsProcessed.count
             ))
@@ -2280,7 +2595,7 @@ public final class WorkspaceController {
                 source: .outlook,
                 enabled: true,
                 state: .live,
-                subtitle: "\(result.profile.email) · \(outlookProcessed.count) recent emails",
+                subtitle: "\(result.profile.email) · \(outlookProcessed.count) \(mailUnit)",
                 lastSyncedAt: now,
                 itemCount: outlookProcessed.count
             ))
@@ -2288,7 +2603,9 @@ public final class WorkspaceController {
             isSyncing = false
             await reloadAll()
             if !silent {
-                showToast(ToastPayload(message: "Synced \(teamsProcessed.count) Teams chats & \(outlookProcessed.count) emails"))
+                let tWord = teamsProcessed.count == 1 ? "Teams conversation" : "Teams conversations"
+                let eWord = outlookProcessed.count == 1 ? "email" : "emails"
+                showToast(ToastPayload(message: "Synced \(teamsProcessed.count) \(tWord) & \(outlookProcessed.count) \(eWord)"))
             }
         } catch {
             isSyncing = false
@@ -2504,6 +2821,10 @@ public final class WorkspaceController {
     }
 
     private func observeWindowOcclusion() {
+        if let existing = occlusionObserver {
+            NotificationCenter.default.removeObserver(existing)
+            occlusionObserver = nil
+        }
         occlusionObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification,
             object: nil,

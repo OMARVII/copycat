@@ -52,6 +52,9 @@ struct QuickLabelOverlay: View {
                         .font(DreamFont.sans(14))
                         .foregroundStyle(p.text)
                         .focused($inputFocused)
+                        .onChange(of: query) { _, _ in
+                            controller.quickLabelSelectedIndex = 0
+                        }
                         .onSubmit { submitPrimaryAction() }
                     Button { controller.closeQuickLabelPicker() } label: {
                         KeycapBadge(key: "ESC")
@@ -269,6 +272,12 @@ struct QuickLabelOverlay: View {
             .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(p.line, lineWidth: 0.75))
             .shadow(color: p.paletteShadow.opacity(0.6), radius: 22, x: 0, y: 12)
             .padding(.top, 78)
+        }
+        .onChange(of: controller.quickLabelSelectedIndex) { _, newVal in
+            let maxIdx = max(0, matchingFolders.count - 1)
+            if newVal > maxIdx {
+                controller.quickLabelSelectedIndex = maxIdx
+            }
         }
         .onAppear { inputFocused = true }
     }

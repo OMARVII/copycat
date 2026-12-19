@@ -69,7 +69,8 @@ public enum SmartLabelEngine {
             return RuleCandidate(matchKind: "project", matchValue: proj.lowercased(), displayLabel: "project \"\(proj)\"")
         }
         if row.source == .teams, let ch = row.channelOrWorkspace, !ch.isEmpty {
-            return RuleCandidate(matchKind: "channel", matchValue: ch.lowercased(), displayLabel: "chat \"\(ch)\"")
+            let kindWord = row.recipientType == "channel" ? "channel" : "chat"
+            return RuleCandidate(matchKind: "channel", matchValue: ch.lowercased(), displayLabel: "\(kindWord) \"\(ch)\"")
         }
         if let target = row.recipientTarget, target.contains("@") {
             let cleanEmail = target.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)

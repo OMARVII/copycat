@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>One calm, native macOS inbox for your coding agents, Microsoft Teams, and Outlook.</strong><br/>
-  Pure ARM64 Swift 6.3 + SwiftUI + AppKit + SQLite WAL/FTS5 — zero Electron, zero WKWebView, ~5 MB app bundle, &lt;50 MB physical RAM.
+  Pure native Swift 6.2+ + SwiftUI + AppKit + SQLite WAL/FTS5 — zero Electron, zero WKWebView, ~6 MB app bundle, &lt;50 MB physical RAM.
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@ Switching between coding agent terminals, Microsoft Teams chats/channels, and Ou
   - Both threads stay bidirectionally linked (`Handed off to Claude · api-gateway`) — and once the agent finishes, click **Draft reply →** to pre-fill the Teams/Outlook composer with the agent's update (strictly un-sent until you review and hit `⌘↵`).
 - **Structured Workspaces — Unified or Dedicated (`⌘1` – `⌘4`)**
   - **All Inbox (`⌘1`):** Groups conversations cleanly **By Source** (`Teams · Outlook · Agents`) with collapsible sections and inline `/` filtering — or toggle **Timeline** in one click.
-  - **Teams (`⌘2`):** Native split-pane workspace separating **Direct Messages**, **Group Chats**, and **Subscribed Channels (`#`)** with real channel thread replies (`graphs__reply_to_channel_message`).
+  - **Teams (`⌘2`):** Native split-pane workspace separating **Direct Messages**, **Group Chats**, and **Subscribed Channels (`#`)** with real channel thread replies.
   - **Outlook (`⌘3`):** Native split-pane email client with clickable links, Markdown & code-block rendering, collapsible quoted history, **To / CC** visibility, attachment chips, two-way Read/Unread sync (`U`), and **Reply / Reply all**.
   - **Orca Coding Agents (`⌘4` / `⌘⇧O`):** Full Orca-class agent command center — **By Project** tree (pinned worktrees, subagent nesting, scheduled **Automations**, **`+ New` worktree launcher `⌘⇧T`**) or **Unified Flow**, plus **`Chat | Diff | Terminal`** (`D` / `T`) with native color-coded git diff review + 1-click file comments back to the agent, live board status (`Todo` / `In progress` / `In review` / `Completed`), editable checkpoint notes, linked PR/Issue pills, and **Orchestration Decision Gate** resolution.
 - **Universal Quick Compose (`C` / `⌘N`) & Time-Based Snooze (`H`)**
@@ -37,7 +37,7 @@ Switching between coding agent terminals, Microsoft Teams chats/channels, and Ou
   - High-signal-only macOS notifications (Teams DMs, `@mentions`, human emails, blocked Orca agents) + Dock unread badge (both toggleable in Settings).
 - **Gmail-Speed Labeling & Standards-Based OAuth 2.1 MCP**
   - Press `F` to label, create on `Enter`, pick smart local suggestions, and auto-label future messages from that sender, channel, or project.
-  - Auto-discovers existing Streamable HTTP MCP servers from **Claude Code**, **Cursor**, **Codex**, or **Antigravity** (or paste any URL) using RFC 9728 / RFC 8414 PKCE S256 with macOS Keychain storage.
+  - Auto-discovers existing Streamable HTTP MCP servers from **Claude Code**, **Claude Desktop**, **Cursor**, **Codex**, or **Antigravity** (or paste any URL) using RFC 9728 / RFC 8414 PKCE S256 with macOS Keychain storage.
 
 | Outlook split-pane reader | Teams DMs, Group Chats & Channels |
 |---|---|
@@ -51,10 +51,10 @@ Switching between coding agent terminals, Microsoft Teams chats/channels, and Ou
 
 ## Native Efficiency vs Electron Stacks
 
-| Metric | Copycat (Native Swift 6.3) | Typical Electron / Web Wrapper |
+| Metric | Copycat (Native Swift 6) | Typical Electron / Web Wrapper |
 |---|---|---|
-| App Bundle Size | **~5 MB** | 180 – 350 MB |
-| Physical RAM (Live) | **~39 MB** (`< 50 MB` idle budget) | 450 – 900 MB |
+| App Bundle Size | **~6 MB** | 180 – 350 MB |
+| Physical RAM (Live) | **~39 – 45 MB** (`< 50 MB` idle budget) | 450 – 900 MB |
 | Idle CPU | **0.0%** (occlusion-aware backoff) | 2 – 8% |
 | Local Search (`⌘K`) | **< 5 ms** (SQLite FTS5) | 80 – 400 ms |
 | Dependencies | **0** third-party Swift packages (system `libsqlite3`) | Hundreds of npm packages |
@@ -65,7 +65,7 @@ Switching between coding agent terminals, Microsoft Teams chats/channels, and Ou
 
 ### Build From Source (No Xcode IDE Required)
 
-Requires **macOS 15+** (Apple Silicon or Intel) and Apple Command Line Tools (`xcode-select --install`).
+Requires **macOS 15+** (Apple Silicon or Intel) and **Swift 6.2+** (Command Line Tools for Xcode 26 or Xcode 26 via `xcode-select --install`).
 
 ```bash
 git clone https://github.com/Virtualriotc/copycat.git
@@ -74,12 +74,19 @@ cd copycat
 # Run unit tests (Swift Testing)
 ./scripts/test.sh
 
-# Build Copycat.app (~5 MB)
+# Build Copycat.app (~6 MB)
 ./scripts/bundle-app.sh
 
-# Launch
+# Launch directly (or install to /Applications for Spotlight & macOS notifications)
 open Copycat.app
+# Optional: cp -R Copycat.app /Applications/ && open /Applications/Copycat.app
 ```
+
+### Connecting Sources (All Optional — Use Any Combination)
+
+- **Orca Coding Agents (Optional):** Automatically connects when [Orca](https://orca.dev) is running locally (`orca` CLI). Copycat also runs cleanly without Orca if you only want Teams & Outlook.
+- **Microsoft Teams & Outlook (Optional):** Connects to any **Streamable HTTP MCP server** exposing Microsoft Graph tools (`graphs__list_chats`, `graphs__list_mail`, `graphs__list_teams`, etc. or a multi-area dispatcher) secured with standard **OAuth 2.1 PKCE** (RFC 9728 / RFC 8414 / RFC 7591). Copycat automatically discovers configured servers from **Claude Code**, **Claude Desktop**, **Cursor**, **Codex**, or **Antigravity** — or paste your server URL directly in **Connections (`⌘5`)** (or pass `COPYCAT_MCP_URL`).
+- **Offline Preview / Visual QA:** Want to explore the UI immediately with fictional sample data? Run `./Copycat.app/Contents/MacOS/Copycat --verify-ui /tmp/copycat-qa --public-demo`.
 
 To package a distributable drag-and-drop `.dmg` + `.zip` + `SHA256SUMS.txt` under `release/`:
 
@@ -95,16 +102,20 @@ To package a distributable drag-and-drop `.dmg` + `.zip` + `SHA256SUMS.txt` unde
 |---|---|
 | `⌘K` | Open Command Palette & instant FTS5 search |
 | `C` / `⌘N` | New Message (Outlook Email or Teams) |
+| `⌘⇧T` | Launch a new isolated Orca worktree agent |
 | `⌘1` / `⌘2` / `⌘3` / `⌘4` / `⌘5` | All Inbox · Teams · Outlook · Agents · Connections |
 | `⌘,` | Settings |
 | `J` / `K` or `↑` / `↓` | Move cleanly in visual order (auto-scrolls) |
+| `↵` | Open selected thread (All Inbox) · Focus reply (Teams & Outlook) |
 | `/` | Inline quick filter + Unread toggle |
 | `A` / `⌘⇧A` | Hand off Teams/Outlook thread to an Orca Agent |
+| `D` / `T` | Toggle Agent **Git Diff** / **Terminal** tab |
 | `H` | Snooze until Later today / Tomorrow 9am / Next Monday |
 | `F` | Quick label & auto-label future messages |
+| `⌘⇧N` | Create a new label in the sidebar |
 | `U` | Toggle Read / Unread (syncs with Outlook) |
 | `S` | Star / Unstar |
-| `R` / `⌘↵` | Focus reply · Send (5-second `Undo Z` grace bar) |
+| `R` / `⌘↵` | Focus reply · Send (5-second `Undo Z` grace bar on M365) |
 | `E` / `L` | Mark Done · Mute |
 | `Z` / `⌘Z` | Undo (5s Outbox cancel or 20-step triage stack) |
 | `⌘⇧O` | Toggle Agents between **By Project** and **Unified Flow** |

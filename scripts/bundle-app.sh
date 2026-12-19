@@ -3,10 +3,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT/Copycat.app"
-BIN_PATH="$ROOT/.build/release/Copycat"
 
-echo "Building release ARM64 binary..."
+echo "Building release binary ($(uname -m))..."
 swift build -c release --package-path "$ROOT" "$@"
+BIN_DIR="$(swift build -c release --package-path "$ROOT" --show-bin-path "$@")"
+BIN_PATH="$BIN_DIR/Copycat"
 
 echo "Packaging $APP_DIR..."
 rm -rf "$APP_DIR"
@@ -23,8 +24,8 @@ if [ -f "$ROOT/Resources/CopycatMark.png" ]; then
   cp "$ROOT/Resources/CopycatMark.png" "$APP_DIR/Contents/Resources/CopycatMark.png"
 fi
 
-# Copy SwiftPM resource bundle if generated alongside the release binary
-for bundle in "$ROOT/.build/release/"*.bundle; do
+# Copy only the active Copycat SwiftPM resource bundle (never stale bundles from earlier package names)
+for bundle in "$BIN_DIR"/Copycat_*.bundle; do
   if [ -d "$bundle" ]; then
     cp -R "$bundle" "$APP_DIR/Contents/Resources/"
   fi

@@ -63,9 +63,13 @@ struct CopycatSpinner: View {
             .rotationEffect(.degrees(rotating ? 360 : 0))
             .onAppear {
                 guard !reduceMotion else { return }
+                rotating = false
                 withAnimation(.linear(duration: 0.72).repeatForever(autoreverses: false)) {
                     rotating = true
                 }
+            }
+            .onDisappear {
+                rotating = false
             }
     }
 }
@@ -447,7 +451,9 @@ struct RichMessageBodyView: View {
 
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
+            // Ignore single-line triple-backtick inline spans like ```let x = 1``` so they don't swallow the rest of the message.
+            let isSingleLineInlineFence = !inCode && trimmed.count > 3 && trimmed.hasPrefix("```") && trimmed.hasSuffix("```")
+            if trimmed.hasPrefix("```") && !isSingleLineInlineFence {
                 if inCode {
                     blocks.append(.code(id: idx, language: codeLang, code: codeLines.joined(separator: "\n")))
                     idx += 1
@@ -474,6 +480,10 @@ struct RichMessageBodyView: View {
         return blocks
     }
 
+    private static let linkDetector: NSDataDetector? = try? NSDataDetector(
+        types: NSTextCheckingResult.CheckingType.link.rawValue
+    )
+
     private static func attributedProse(_ text: String, linkColor: Color) -> AttributedString {
         // Parse inline markdown (bold, italic, inline code, [label](url)) while preserving single newlines
         var attr: AttributedString
@@ -489,9 +499,10 @@ struct RichMessageBodyView: View {
             attr = AttributedString(text)
         }
 
-        // Auto-link bare http(s):// URLs that weren't already markdown links
+        // Auto-link ONLY explicit bare http(s):// URLs outside inline code runs
+        // (never turn filenames like README.md, deploy.sh, or Copycat.app into external http:// links).
         let plain = String(attr.characters)
-        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+        if let detector = Self.linkDetector, plain.contains("://") {
             let ns = plain as NSString
             let matches = detector.matches(in: plain, range: NSRange(location: 0, length: ns.length))
             for m in matches {
@@ -501,7 +512,14 @@ struct RichMessageBodyView: View {
                       let upper = AttributedString.Index(strRange.upperBound, within: attr) else {
                     continue
                 }
-                if attr[lower..<upper].link == nil {
+                let matchedLower = plain[strRange].lowercased()
+                guard matchedLower.hasPrefix("https://") || matchedLower.hasPrefix("http://") else {
+                    continue
+                }
+                let touchesInlineCode = attr[lower..<upper].runs.contains {
+                    $0.inlinePresentationIntent?.contains(.code) == true
+                }
+                if !touchesInlineCode && attr[lower..<upper].link == nil {
                     attr[lower..<upper].link = url
                 }
             }

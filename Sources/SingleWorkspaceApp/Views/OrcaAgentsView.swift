@@ -145,6 +145,7 @@ struct OrcaAgentsView: View {
             .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
         }
         .buttonStyle(.plain)
+        .help("Switch Agents view (⌘⇧O)")
     }
 
     private var orcaOfflineState: some View {
@@ -185,7 +186,8 @@ struct OrcaAgentsView: View {
                                 .font(DreamFont.sans(12.5, weight: .medium))
                                 .foregroundStyle(p.dim)
                             if controller.orcaAgentFilter != .all && !controller.orcaSessions.isEmpty {
-                                Button("Show all \(controller.orcaSessions.count) sessions") {
+                                let sessWord = controller.orcaSessions.count == 1 ? "session" : "sessions"
+                                Button("Show all \(controller.orcaSessions.count) \(sessWord)") {
                                     controller.setOrcaFilter(.all)
                                 }
                                 .font(DreamFont.sans(12))
@@ -385,35 +387,63 @@ struct OrcaAgentsView: View {
     // MARK: - Mode B: Calm Unified Flow (Quiet, Hairline-Separated Stream — Zero Card Clutter)
 
     private var selectedTargetSession: InboxRowSummary? {
-        let pool = controller.filteredOrcaSessions
-        return pool.first(where: { $0.id == controller.unifiedReplyTargetId }) ?? pool.first
+        guard let targetId = controller.effectiveUnifiedReplyTargetId else { return nil }
+        return controller.filteredOrcaSessions.first(where: { $0.id == targetId })
     }
 
     private var calmUnifiedFlowView: some View {
         ZStack(alignment: .bottom) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(controller.filteredOrcaSessions) { session in
-                        let targeted = session.id == selectedTargetSession?.id
-                        UnifiedAgentRow(
-                            session: session,
-                            isTargeted: targeted,
-                            onTarget: { controller.unifiedReplyTargetId = session.id },
-                            onOpenProjectView: {
-                                controller.selectedOrcaSessionId = session.id
-                                controller.orcaViewMode = .agentChats
-                            },
-                            onOpenInOrca: {
-                                Task { await controller.openInOrca(terminalHandle: session.orcaTerminalId) }
-                            }
-                        )
+            if controller.filteredOrcaSessions.isEmpty {
+                VStack(spacing: 10) {
+                    Text("No matching agent sessions")
+                        .font(DreamFont.sans(15, weight: .medium))
+                        .foregroundStyle(p.text)
+                    Text("Switch the filter above or launch a new Orca worktree agent with ⌘⇧T.")
+                        .font(DreamFont.sans(12.5))
+                        .foregroundStyle(p.faint)
+                        .multilineTextAlignment(.center)
+                    if controller.orcaAgentFilter != .all && !controller.orcaSessions.isEmpty {
+                        let sessWord = controller.orcaSessions.count == 1 ? "session" : "sessions"
+                        Button("Show all \(controller.orcaSessions.count) \(sessWord)") {
+                            controller.setOrcaFilter(.all)
+                        }
+                        .font(DreamFont.sans(12, weight: .medium))
+                        .foregroundStyle(p.accentText)
+                        .padding(.horizontal, 12)
+                        .frame(height: 27)
+                        .background(p.accentSoft)
+                        .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                        .buttonStyle(DreamPressButtonStyle())
+                        .padding(.top, 2)
                     }
                 }
-                .frame(maxWidth: 740, alignment: .leading)
-                .padding(.horizontal, 36)
-                .padding(.top, 10)
-                .padding(.bottom, 128)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.bottom, 90)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(controller.filteredOrcaSessions) { session in
+                            let targeted = session.id == selectedTargetSession?.id
+                            UnifiedAgentRow(
+                                session: session,
+                                isTargeted: targeted,
+                                onTarget: { controller.unifiedReplyTargetId = session.id },
+                                onOpenProjectView: {
+                                    controller.selectedOrcaSessionId = session.id
+                                    controller.orcaViewMode = .agentChats
+                                },
+                                onOpenInOrca: {
+                                    Task { await controller.openInOrca(terminalHandle: session.orcaTerminalId) }
+                                }
+                            )
+                        }
+                    }
+                    .frame(maxWidth: 740, alignment: .leading)
+                    .padding(.horizontal, 36)
+                    .padding(.top, 10)
+                    .padding(.bottom, 128)
+                    .frame(maxWidth: .infinity)
+                }
             }
 
             VStack(spacing: 0) {
@@ -469,7 +499,8 @@ struct OrcaAgentsView: View {
                 .padding(.bottom, 4)
             }
 
-            let canSend = !controller.unifiedComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && selectedTargetSession != nil
+            let isSendingTarget = selectedTargetSession.map { controller.isSending(threadId: $0.id) } ?? false
+            let canSend = !controller.unifiedComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && selectedTargetSession != nil && !isSendingTarget
             HStack(spacing: 10) {
                 TextField(
                     "Reply to \(selectedTargetSession?.title ?? "agent")…",
@@ -484,10 +515,10 @@ struct OrcaAgentsView: View {
 
                 Button {
                     if let id = selectedTargetSession?.id {
-                        Task { await controller.sendAgentReply(threadId: id, text: controller.unifiedComposerText) }
+                        Task { await controller.sendAgentReply(threadId: id, text: controller.unifiedComposerText, origin: .unifiedFlow) }
                     }
                 } label: {
-                    Text("Send ⌘↵")
+                    Text(isSendingTarget ? "Sending…" : "Send ⌘↵")
                         .font(DreamFont.sans(12, weight: .medium))
                         .foregroundStyle(canSend ? p.primaryButtonFg : p.faint)
                         .padding(.horizontal, 11)

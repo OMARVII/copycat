@@ -27,7 +27,7 @@ struct MenuBarPopoverView: View {
                     .font(DreamFont.sans(13.5, weight: .semibold))
                     .foregroundStyle(p.text)
                 if controller.needsYouCount > 0 {
-                    Text("\(controller.needsYouCount) waiting")
+                    Text(controller.needsYouCount == 1 ? "1 needs reply" : "\(controller.needsYouCount) need reply")
                         .font(DreamFont.sans(11, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(p.accentText)
@@ -95,7 +95,7 @@ struct MenuBarPopoverView: View {
                         .font(DreamFont.sans(13.5, weight: .semibold))
                         .foregroundStyle(p.text)
                     Text(controller.activeOrcaAttentionCount > 0
-                         ? "\(controller.activeOrcaAttentionCount) agents active in background."
+                         ? (controller.activeOrcaAttentionCount == 1 ? "1 agent active in background." : "\(controller.activeOrcaAttentionCount) agents active in background.")
                          : "Everything awaiting your reply is clear.")
                         .font(DreamFont.sans(11.5))
                         .foregroundStyle(p.faint)
@@ -109,7 +109,7 @@ struct MenuBarPopoverView: View {
                         HStack(spacing: 9) {
                             SourceTile(source: row.source, harness: row.agentHarness, size: 18)
                             VStack(alignment: .leading, spacing: 1.5) {
-                                Text(row.projectName ?? row.channelOrWorkspace ?? row.senderName)
+                                Text(popoverRowTitle(row))
                                     .font(DreamFont.sans(12, weight: .medium))
                                     .foregroundStyle(p.text)
                                     .lineLimit(1)
@@ -156,6 +156,7 @@ struct MenuBarPopoverView: View {
 
                 Button("New ⌘N") {
                     activateMainWindow()
+                    guard !controller.isOAuthModalVisible else { return }
                     controller.openCompose()
                 }
                 .font(DreamFont.sans(11.5))
@@ -190,8 +191,23 @@ struct MenuBarPopoverView: View {
         }
     }
 
+    private func popoverRowTitle(_ row: InboxRowSummary) -> String {
+        if row.source == .orca {
+            return row.projectName ?? row.senderName
+        }
+        if row.recipientType == "channel" {
+            let channelLabel = row.channelOrWorkspace ?? row.title
+            if let team = row.projectName, !team.isEmpty, !channelLabel.contains(team) {
+                return "\(channelLabel) · \(team)"
+            }
+            return channelLabel
+        }
+        return row.channelOrWorkspace ?? row.senderName
+    }
+
     private func openMainWindowAndSelect(_ row: InboxRowSummary) {
         activateMainWindow()
+        guard !controller.isOAuthModalVisible else { return }
         controller.jumpToThread(id: row.id)
     }
 }

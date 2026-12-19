@@ -24,6 +24,7 @@ struct ConnectionsView: View {
                 .background(p.wash)
                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .buttonStyle(.plain)
+                .help("Sync workspace (⌘⇧R)")
             }
             .frame(height: 52)
             .padding(.horizontal, 20)
@@ -35,7 +36,7 @@ struct ConnectionsView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         sectionHeader(
                             "TEAMS & OUTLOOK (MCP · OAUTH 2.1)",
-                            subtitle: "Auto-detects MCP servers configured in Claude Code, Cursor, Codex, or Antigravity — or paste any Streamable HTTP MCP URL."
+                            subtitle: "Auto-detects MCP servers configured in Claude Code, Claude Desktop, Cursor, Codex, or Antigravity — or paste any Streamable HTTP MCP URL."
                         )
 
                         VStack(alignment: .leading, spacing: 14) {
@@ -233,7 +234,7 @@ struct ConnectionsView: View {
                         .background(p.appBg)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(p.line, lineWidth: 1))
-                        .task {
+                        .task(id: controller.m365Auth.signedIn) {
                             if controller.m365Auth.signedIn && controller.availableTeamsChannels.isEmpty {
                                 await controller.loadAvailableTeamsChannels()
                             }
@@ -417,6 +418,7 @@ struct SettingsView: View {
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                                 .controlSize(.small)
+                                .tint(p.accent)
                         }
                         .padding(14)
 
@@ -436,6 +438,7 @@ struct SettingsView: View {
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                                 .controlSize(.small)
+                                .tint(p.accent)
                         }
                         .padding(14)
                     }
@@ -476,6 +479,8 @@ struct SettingsView: View {
                             .labelsHidden()
                             .frame(width: 112)
 
+                            let canAddRule = !newRuleNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && !newRuleKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             Button("Add") {
                                 Task {
                                     await controller.addTriageRule(note: newRuleNote, keyword: newRuleKeyword, bucket: newRuleBucket)
@@ -484,12 +489,13 @@ struct SettingsView: View {
                                 }
                             }
                             .font(DreamFont.sans(12, weight: .medium))
-                            .foregroundStyle(p.primaryButtonFg)
+                            .foregroundStyle(canAddRule ? p.primaryButtonFg : p.faint)
                             .padding(.horizontal, 12)
                             .frame(height: 31)
-                            .background(p.primaryButtonBg)
+                            .background(canAddRule ? p.primaryButtonBg : p.wash)
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                             .buttonStyle(.plain)
+                            .disabled(!canAddRule)
                         }
 
                         if !controller.triageRules.isEmpty {
@@ -543,7 +549,8 @@ struct SettingsView: View {
                                             .fill(controller.folder(for: rule.folderId)?.swatchColor(in: p) ?? p.accent)
                                             .frame(width: 6, height: 6)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text("Auto-label \(rule.displayLabel)")
+                                            let preposition = rule.matchKind == "sender" ? "messages from" : "messages in"
+                                            Text("Auto-label \(preposition) \(rule.displayLabel)")
                                                 .font(DreamFont.sans(13))
                                                 .foregroundStyle(p.text)
                                             Text("→ \(controller.folderName(for: rule.folderId) ?? "Label")")
@@ -584,7 +591,10 @@ struct SettingsView: View {
 
                         HStack(spacing: 12) {
                             metricCard(title: "Physical RAM", value: String(format: "%.1f MB", controller.memoryFootprintMB))
-                            metricCard(title: "Local Index", value: "\(controller.dbStats.totalThreads) threads")
+                            metricCard(
+                                title: "Local Index",
+                                value: controller.dbStats.totalThreads == 1 ? "1 thread" : "\(controller.dbStats.totalThreads) threads"
+                            )
                             metricCard(title: "SQLite Size", value: "\(max(1, (controller.dbStats.dbFileBytes + controller.dbStats.walFileBytes) / 1024)) KB")
                         }
 

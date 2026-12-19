@@ -142,21 +142,25 @@ struct ShortcutsHelpOverlay: View {
     private let leftItems: [(String, String)] = [
         ("⌘K", "Search & commands"),
         ("C / ⌘N", "New message (Email / Teams)"),
-        ("⌘1 – ⌘4", "All Inbox · Teams · Outlook · Agents"),
+        ("⌘⇧T", "New Orca worktree agent"),
+        ("⌘1 – ⌘4", "Inbox · Teams · Outlook · Agents"),
         ("⌘5 / ⌘,", "Connections · Settings"),
-        ("J / K", "Next / previous item"),
+        ("J / K / ↑↓", "Next / previous item"),
         ("/", "Filter current view"),
-        ("↵ / Esc", "Open · Back / close")
+        ("↵ / Esc", "Open · Back / close"),
+        ("⌘⇧N / ⌘⇧R", "New label · Sync workspace"),
+        ("?", "Toggle keyboard shortcuts")
     ]
 
     private let rightItems: [(String, String)] = [
-        ("A", "Hand off to Orca Agent"),
+        ("A / ⌘⇧A", "Hand off to Orca agent"),
+        ("D / T", "Agent Git Diff · Terminal"),
         ("H", "Snooze until later"),
-        ("F", "Quick label & auto-file"),
-        ("U", "Toggle Read / Unread"),
+        ("F", "Quick label & auto-label"),
+        ("U", "Toggle read / unread"),
         ("S", "Star / unstar"),
-        ("R / ⌘↵", "Reply · Send (5s Undo)"),
-        ("E / L", "Done · Mute"),
+        ("R / ⌘↵", "Reply · Send (5s Undo on M365)"),
+        ("E / L", "Mark done · Mute"),
         ("Z / ⌘Z", "Undo (20-step stack)"),
         ("⌘⇧O / ⌘⇧D", "Agents view · Theme")
     ]
@@ -197,8 +201,8 @@ struct ShortcutsHelpOverlay: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .padding(20)
-            .frame(width: 540)
+            .padding(22)
+            .frame(width: 684)
             .background(p.appRaised)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.lineStrong, lineWidth: 1))
@@ -209,10 +213,12 @@ struct ShortcutsHelpOverlay: View {
     private func shortcutRow(_ key: String, _ desc: String) -> some View {
         HStack(spacing: 10) {
             KeycapBadge(key: key)
-                .frame(minWidth: 46, alignment: .leading)
+                .frame(minWidth: 74, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
             Text(desc)
                 .font(DreamFont.sans(12.5))
                 .foregroundStyle(p.dim)
+                .lineLimit(1)
             Spacer(minLength: 0)
         }
     }

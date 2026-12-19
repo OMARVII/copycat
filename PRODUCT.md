@@ -34,7 +34,7 @@ Active Orca sessions are surfaced in two switchable, first-class modes (toggled 
 - A single calm chronological/priority feed across **all active Orca agents**.
 - Every incoming agent message, decision gate, or completed milestone renders as an attributed card/comment carrying:
   - **Agent harness icon** (Antigravity, Claude, Codex, OpenCode, etc.)
-  - **Agent + Workspace pill** (e.g., `Antigravity · Single-workspace`, `Claude · billing-api (feat/pr-412)`)
+  - **Agent + Workspace pill** (e.g., `Antigravity · copycat`, `Claude · billing-api (feat/pr-412)`)
   - **Live status glyph** (`waiting` orange dot, `working` breathing half-circle, `blocked` orange ring, `done` grey dot)
   - **1-key decision options** (`1 Approve / Merge`, `2 Reply / Steer`) when the agent is waiting on input.
 - Replying inline (`R`) automatically routes to that exact message's Orca `terminalId` / `sessionId`, OR typing in the top/bottom Unified Omni-Composer lets you `@workspace` target a specific agent or delegate to a Chief-of-Staff coordinator agent.

@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 final class CopycatAppDelegate: NSObject, NSApplicationDelegate {
     static var openMainWindowHandler: (@MainActor () -> Void)?
+    static var onAppTerminateHandler: (@MainActor () -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -28,6 +29,10 @@ final class CopycatAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         return true
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Self.onAppTerminateHandler?()
+    }
 }
 
 private struct MenuBarLabelView: View {
@@ -47,6 +52,9 @@ private struct MenuBarLabelView: View {
             CopycatAppDelegate.openMainWindowHandler = {
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
+            }
+            CopycatAppDelegate.onAppTerminateHandler = {
+                controller.stopBackgroundTasks()
             }
             guard !didEnsureLaunchWindow else { return }
             didEnsureLaunchWindow = true
@@ -81,56 +89,61 @@ struct SingleWorkspaceApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Message…") {
+                    guard !controller.isOAuthModalVisible else { return }
                     controller.openCompose()
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
                 Button("Command Palette…") {
+                    guard !controller.isOAuthModalVisible else { return }
                     controller.togglePalette()
                 }
                 .keyboardShortcut("k", modifiers: .command)
             }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {
-                    controller.dismissAllOverlays()
-                    controller.showOnboarding = false
-                    controller.destination = .settings
+                    guard !controller.isOAuthModalVisible else { return }
+                    controller.selectSettingsView()
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
             CommandMenu("Copycat") {
                 Button("All Inbox") {
+                    guard !controller.isOAuthModalVisible else { return }
                     controller.selectInboxRoot()
                 }
                 .keyboardShortcut("1", modifiers: .command)
 
                 Button("Teams") {
+                    guard !controller.isOAuthModalVisible else { return }
                     controller.selectTeamsView()
                 }
                 .keyboardShortcut("2", modifiers: .command)
 
                 Button("Outlook") {
+                    guard !controller.isOAuthModalVisible else { return }
                     controller.selectOutlookView()
                 }
                 .keyboardShortcut("3", modifiers: .command)
 
                 Button("Agents") {
-                    controller.dismissAllOverlays()
-                    controller.showOnboarding = false
-                    controller.destination = .agents
+                    guard !controller.isOAuthModalVisible else { return }
+                    controller.selectAgentsView()
                 }
                 .keyboardShortcut("4", modifiers: .command)
 
                 Button("Connections") {
-                    controller.dismissAllOverlays()
-                    controller.showOnboarding = false
-                    controller.destination = .connections
+                    guard !controller.isOAuthModalVisible else { return }
+                    controller.selectConnectionsView()
                 }
                 .keyboardShortcut("5", modifiers: .command)
 
                 Divider()
 
                 Button("New Label…") {
+                    guard !controller.isOAuthModalVisible else { return }
+                    controller.dismissAllOverlays()
+                    controller.showOnboarding = false
                     controller.sidebarCollapsed = false
                     controller.foldersSectionExpanded = true
                     controller.isCreatingFolderInline = true
@@ -138,14 +151,26 @@ struct SingleWorkspaceApp: App {
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
 
+                Button("Hand Off to Orca Agent…") {
+                    guard !controller.isOAuthModalVisible else { return }
+                    let visibleHuman = (controller.destination == .inbox || controller.isSplitChannelDestination)
+                        && controller.activeThread != nil
+                        && controller.activeThread?.summary.source != .orca
+                    if visibleHuman, let thread = controller.activeThread {
+                        controller.openAgentHandoff(for: thread)
+                    }
+                }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+
                 Button("New Orca Worktree Agent…") {
+                    guard !controller.isOAuthModalVisible else { return }
                     controller.openNewAgentModal()
                 }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
 
                 Button("Switch Agent View (By Project / Unified Flow)") {
-                    controller.showOnboarding = false
-                    controller.destination = .agents
+                    guard !controller.isOAuthModalVisible else { return }
+                    controller.selectAgentsView()
                     controller.toggleOrcaViewMode()
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
@@ -156,6 +181,7 @@ struct SingleWorkspaceApp: App {
                 .keyboardShortcut("d", modifiers: [.command, .shift])
 
                 Button("Sync Workspace") {
+                    guard !controller.isOAuthModalVisible else { return }
                     Task { await controller.syncAllNow() }
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
@@ -163,10 +189,12 @@ struct SingleWorkspaceApp: App {
                 Divider()
 
                 Button("Keyboard Shortcuts") {
+                    guard !controller.isOAuthModalVisible else { return }
                     controller.showShortcutsOverlay.toggle()
                 }
 
                 Button("Open Setup Guide…") {
+                    guard !controller.isOAuthModalVisible else { return }
                     controller.reopenOnboarding()
                 }
             }

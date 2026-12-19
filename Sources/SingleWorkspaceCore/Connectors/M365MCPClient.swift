@@ -246,6 +246,7 @@ public actor M365MCPClient {
     private var tokens: StoredOAuthTokens?
     private var didLoadStoredTokens: Bool = false
     private var mcpSessionId: String?
+    private var isInitialized: Bool = false
     private var toolStrategy: ToolStrategy?
     private var initTask: Task<Void, Error>?
     private var refreshTask: Task<Void, Error>?
@@ -274,8 +275,10 @@ public actor M365MCPClient {
         let discovered = autoDiscoverLocalMCP ? LocalMCPDiscovery.discoverAll() : []
         self.discoveredServers = discovered
 
-        let envURL = ProcessInfo.processInfo.environment["SINGLE_WORKSPACE_MCP_URL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let envURL = (
+            ProcessInfo.processInfo.environment["COPYCAT_MCP_URL"]
+            ?? ProcessInfo.processInfo.environment["SINGLE_WORKSPACE_MCP_URL"]
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
         let savedURL = UserDefaults.standard.string(forKey: Self.endpointDefaultsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -337,10 +340,17 @@ public actor M365MCPClient {
             endpointDetectedFrom = nil
         }
         if normalized != endpointURLString {
+            refreshTask?.cancel()
+            refreshTask = nil
+            initTask?.cancel()
+            initTask = nil
             endpointURLString = normalized
             UserDefaults.standard.set(normalized, forKey: Self.endpointDefaultsKey)
             mcpSessionId = nil
+            isInitialized = false
             toolStrategy = nil
+            cachedChannels = []
+            lastChannelListFetch = nil
             if tokens?.endpointURL != normalized {
                 tokens = nil
                 cachedProfile = nil
@@ -425,11 +435,18 @@ public actor M365MCPClient {
     }
 
     public func signOut() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        initTask?.cancel()
+        initTask = nil
         didLoadStoredTokens = true
         tokens = nil
         mcpSessionId = nil
+        isInitialized = false
         toolStrategy = nil
         cachedProfile = nil
+        cachedChannels = []
+        lastChannelListFetch = nil
         keychain.delete(account: Self.tokenKeychainAccount)
     }
 
@@ -502,6 +519,7 @@ public actor M365MCPClient {
         self.didLoadStoredTokens = true
         self.tokens = newTokens
         self.mcpSessionId = nil
+        self.isInitialized = false
         self.toolStrategy = nil
         saveTokens(newTokens)
 
@@ -645,14 +663,20 @@ public actor M365MCPClient {
     public func syncTeamsAndOutlook(chatLimit: Int = 18, mailLimit: Int = 25) async throws -> (
         profile: M365UserProfile,
         teamsThreads: [ThreadDetail],
-        outlookThreads: [ThreadDetail]
+        outlookThreads: [ThreadDetail],
+        hadPartialTeamsError: Bool
     ) {
         let profile = try await fetchMyProfile()
         async let chatsTask = syncTeamsChats(profile: profile, limit: chatLimit)
         async let channelsTask = syncSubscribedTeamsChannels(profile: profile)
         async let mailTask = syncOutlookMail(profile: profile, limit: mailLimit)
-        let (chats, channels, mail) = try await (chatsTask, channelsTask, mailTask)
-        return (profile, chats + channels, mail)
+        let (chatsResult, channelsResult, mail) = try await (chatsTask, channelsTask, mailTask)
+        return (
+            profile,
+            chatsResult.threads + channelsResult.threads,
+            mail,
+            chatsResult.hadPartialError || channelsResult.hadPartialError
+        )
     }
 
     // MARK: - Teams Channels Discovery & Subscription
@@ -674,22 +698,29 @@ public actor M365MCPClient {
     }
 
     public func fetchAvailableTeamsChannels(forceRefresh: Bool = false) async throws -> [TeamsChannelDescriptor] {
+        try await fetchAvailableTeamsChannelsWithStatus(forceRefresh: forceRefresh).channels
+    }
+
+    private func fetchAvailableTeamsChannelsWithStatus(
+        forceRefresh: Bool = false
+    ) async throws -> (channels: [TeamsChannelDescriptor], hadPartialError: Bool) {
         if !forceRefresh, !cachedChannels.isEmpty,
            let last = lastChannelListFetch, Date().timeIntervalSince(last) < 600 {
-            return cachedChannels
+            return (cachedChannels, false)
         }
         let teamsResp = try await callM365(op: "graphs__list_teams", args: [:])
         let teamDicts = teamsResp["value"] as? [[String: Any]] ?? []
         guard !teamDicts.isEmpty else {
             cachedChannels = []
             lastChannelListFetch = Date()
-            return []
+            return ([], false)
         }
 
         let limitedTeams = Array(teamDicts.prefix(12))
         var discovered: [TeamsChannelDescriptor] = []
+        var hadPartialListError = false
 
-        await withTaskGroup(of: [TeamsChannelDescriptor].self) { group in
+        await withTaskGroup(of: (channels: [TeamsChannelDescriptor], failed: Bool).self) { group in
             for team in limitedTeams {
                 guard let teamId = team["id"] as? String else { continue }
                 let teamName = ((team["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Team"
@@ -697,8 +728,9 @@ public actor M365MCPClient {
                     await self.fetchChannelsForTeam(teamId: teamId, teamName: teamName)
                 }
             }
-            for await list in group {
-                discovered.append(contentsOf: list)
+            for await item in group {
+                if item.failed { hadPartialListError = true }
+                discovered.append(contentsOf: item.channels)
             }
         }
 
@@ -706,15 +738,24 @@ public actor M365MCPClient {
             if lhs.teamName != rhs.teamName { return lhs.teamName.localizedCaseInsensitiveCompare(rhs.teamName) == .orderedAscending }
             return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
         }
-        cachedChannels = sorted
-        lastChannelListFetch = Date()
-        return sorted
+        if !hadPartialListError {
+            cachedChannels = sorted
+            lastChannelListFetch = Date()
+        }
+        return (sorted, hadPartialListError)
     }
 
-    private func syncSubscribedTeamsChannels(profile: M365UserProfile) async -> [ThreadDetail] {
-        guard let allChannels = try? await fetchAvailableTeamsChannels(), !allChannels.isEmpty else {
-            return []
+    private func syncSubscribedTeamsChannels(profile: M365UserProfile) async -> (threads: [ThreadDetail], hadPartialError: Bool) {
+        let allChannels: [TeamsChannelDescriptor]
+        let listHadPartialError: Bool
+        do {
+            let fetched = try await fetchAvailableTeamsChannelsWithStatus()
+            allChannels = fetched.channels
+            listHadPartialError = fetched.hadPartialError
+        } catch {
+            return ([], true)
         }
+        guard !allChannels.isEmpty else { return ([], listHadPartialError) }
 
         let targetChannels: [TeamsChannelDescriptor]
         let customized = UserDefaults.standard.bool(forKey: Self.customizedChannelsKey)
@@ -728,11 +769,18 @@ public actor M365MCPClient {
             UserDefaults.standard.set(chosen.map(\.id), forKey: Self.subscribedChannelsKey)
             targetChannels = chosen
         }
-        guard !targetChannels.isEmpty else { return [] }
+        guard !targetChannels.isEmpty else { return ([], listHadPartialError) }
 
         var results: [ThreadDetail] = []
-        await withTaskGroup(of: ThreadDetail?.self) { group in
-            for ch in targetChannels.prefix(8) {
+        var hadError = listHadPartialError
+        await withTaskGroup(of: (thread: ThreadDetail?, failed: Bool).self) { group in
+            let maxConcurrent = 4
+            var nextIdx = 0
+
+            func enqueueNext() {
+                guard nextIdx < targetChannels.count else { return }
+                let ch = targetChannels[nextIdx]
+                nextIdx += 1
                 group.addTask { [self] in
                     await self.fetchSingleChannelThread(
                         channel: ch,
@@ -741,19 +789,25 @@ public actor M365MCPClient {
                     )
                 }
             }
-            for await item in group {
-                if let item { results.append(item) }
+
+            for _ in 0..<min(maxConcurrent, targetChannels.count) {
+                enqueueNext()
+            }
+            while let item = await group.next() {
+                if item.failed { hadError = true }
+                if let t = item.thread { results.append(t) }
+                enqueueNext()
             }
         }
-        return results.sorted { $0.summary.updatedAt > $1.summary.updatedAt }
+        return (results.sorted { $0.summary.updatedAt > $1.summary.updatedAt }, hadError)
     }
 
-    private func fetchChannelsForTeam(teamId: String, teamName: String) async -> [TeamsChannelDescriptor] {
+    private func fetchChannelsForTeam(teamId: String, teamName: String) async -> (channels: [TeamsChannelDescriptor], failed: Bool) {
         guard let chResp = try? await callM365(op: "graphs__list_channels", args: ["teamId": teamId]),
               let chDicts = chResp["value"] as? [[String: Any]] else {
-            return []
+            return ([], true)
         }
-        return chDicts.compactMap { ch -> TeamsChannelDescriptor? in
+        let list = chDicts.compactMap { ch -> TeamsChannelDescriptor? in
             guard let chId = ch["id"] as? String,
                   let name = (ch["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !name.isEmpty else { return nil }
@@ -765,30 +819,48 @@ public actor M365MCPClient {
                 webUrl: ch["webUrl"] as? String
             )
         }
+        return (list, false)
     }
 
     private func fetchSingleChannelThread(
         channel: TeamsChannelDescriptor,
         myUserId: String,
         myDisplayName: String
-    ) async -> ThreadDetail? {
+    ) async -> (thread: ThreadDetail?, failed: Bool) {
         guard let resp = try? await callM365(
             op: "graphs__list_channel_messages",
             args: ["teamId": channel.teamId, "channelId": channel.channelId, "top": 8]
-        ) else { return nil }
-        let rawMsgs = resp["value"] as? [[String: Any]] ?? []
-        return Self.buildTeamsChannelThread(
+        ) else { return (nil, true) }
+        var rawMsgs = resp["value"] as? [[String: Any]] ?? []
+        if let latestPostId = rawMsgs.first?["id"] as? String,
+           let repliesResp = try? await callM365(
+            op: "graphs__list_channel_replies",
+            args: ["teamId": channel.teamId, "channelId": channel.channelId, "messageId": latestPostId, "top": 8]
+           ),
+           let replies = repliesResp["value"] as? [[String: Any]] {
+            rawMsgs.append(contentsOf: replies)
+        }
+        let thread = Self.buildTeamsChannelThread(
             channel: channel,
             rawMessages: rawMsgs,
             myUserId: myUserId,
             myDisplayName: myDisplayName
         )
+        return (thread, false)
     }
 
     public func fetchLatestChannelMessages(teamId: String, channelId: String, threadId: String) async throws -> [MessageItem] {
         let profile = try await fetchMyProfile()
         let resp = try await callM365(op: "graphs__list_channel_messages", args: ["teamId": teamId, "channelId": channelId, "top": 15])
-        let rawMsgs = resp["value"] as? [[String: Any]] ?? []
+        var rawMsgs = resp["value"] as? [[String: Any]] ?? []
+        if let latestPostId = rawMsgs.first?["id"] as? String,
+           let repliesResp = try? await callM365(
+            op: "graphs__list_channel_replies",
+            args: ["teamId": teamId, "channelId": channelId, "messageId": latestPostId, "top": 12]
+           ),
+           let replies = repliesResp["value"] as? [[String: Any]] {
+            rawMsgs.append(contentsOf: replies)
+        }
         return Self.parseTeamsMessages(rawMessages: rawMsgs, threadId: threadId, myUserId: profile.id)
     }
 
@@ -867,15 +939,16 @@ public actor M365MCPClient {
         return contacts
     }
 
-    private func syncTeamsChats(profile: M365UserProfile, limit: Int) async throws -> [ThreadDetail] {
+    private func syncTeamsChats(profile: M365UserProfile, limit: Int) async throws -> (threads: [ThreadDetail], hadPartialError: Bool) {
         let chatsResp = try await callM365(op: "graphs__list_chats", args: ["top": limit])
         let chatDicts = chatsResp["value"] as? [[String: Any]] ?? []
-        guard !chatDicts.isEmpty else { return [] }
+        guard !chatDicts.isEmpty else { return ([], false) }
 
         let indexedChats = Array(chatDicts.prefix(limit).enumerated())
         var results: [(Int, ThreadDetail)] = []
+        var hadError = false
 
-        await withTaskGroup(of: (Int, ThreadDetail)?.self) { group in
+        await withTaskGroup(of: (idx: Int, thread: ThreadDetail?, failed: Bool).self) { group in
             var nextIdx = 0
             let maxConcurrent = 5
 
@@ -886,14 +959,12 @@ public actor M365MCPClient {
                 guard (chat["id"] as? String) != nil else { return }
                 let chatMeta = Self.extractChatMeta(chat: chat, myUserId: profile.id, myEmail: profile.email)
                 group.addTask { [self] in
-                    guard let thread = await self.fetchSingleTeamsThread(
+                    let fetched = await self.fetchSingleTeamsThread(
                         meta: chatMeta,
                         myUserId: profile.id,
                         myDisplayName: profile.displayName
-                    ) else {
-                        return nil
-                    }
-                    return (idx, thread)
+                    )
+                    return (idx, fetched.thread, fetched.failed)
                 }
             }
 
@@ -902,21 +973,24 @@ public actor M365MCPClient {
             }
 
             while let item = await group.next() {
-                if let item { results.append(item) }
+                if item.failed { hadError = true }
+                if let t = item.thread { results.append((item.idx, t)) }
                 enqueueNext()
             }
         }
 
-        return results.sorted { $0.0 < $1.0 }.map(\.1)
+        return (results.sorted { $0.0 < $1.0 }.map(\.1), hadError)
     }
 
-    private func fetchSingleTeamsThread(meta: TeamsChatMeta, myUserId: String, myDisplayName: String) async -> ThreadDetail? {
-        let msgsResp = try? await callM365(
+    private func fetchSingleTeamsThread(meta: TeamsChatMeta, myUserId: String, myDisplayName: String) async -> (thread: ThreadDetail?, failed: Bool) {
+        guard let msgsResp = try? await callM365(
             op: "graphs__list_chat_messages",
             args: ["chatId": meta.chatId, "top": 10]
-        )
-        let rawMsgs = msgsResp?["value"] as? [[String: Any]] ?? []
-        return Self.buildTeamsThread(meta: meta, rawMessages: rawMsgs, myUserId: myUserId, myDisplayName: myDisplayName)
+        ) else {
+            return (nil, true)
+        }
+        let rawMsgs = msgsResp["value"] as? [[String: Any]] ?? []
+        return (Self.buildTeamsThread(meta: meta, rawMessages: rawMsgs, myUserId: myUserId, myDisplayName: myDisplayName), false)
     }
 
     private func syncOutlookMail(profile: M365UserProfile, limit: Int) async throws -> [ThreadDetail] {
@@ -1024,8 +1098,9 @@ public actor M365MCPClient {
                     "content": formattedHTML
                 ]
             ])
-            let msgId = resp["id"] as? String
-            return ExternalDeliveryResult(delivered: true, serverMessageId: msgId, message: "Delivered to \(recipientTarget) on Teams")
+            let rawMsgId = resp["id"] as? String
+            let normalizedMsgId = rawMsgId.map { $0.hasPrefix("teams-msg-") ? $0 : "teams-msg-\($0)" }
+            return ExternalDeliveryResult(delivered: true, serverMessageId: normalizedMsgId, message: "Delivered to \(recipientTarget) on Teams")
         } catch {
             return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
         }
@@ -1059,8 +1134,9 @@ public actor M365MCPClient {
                 op = "graphs__send_channel_message"
             }
             let resp = try await callM365(op: op, args: args)
-            let msgId = resp["id"] as? String
-            return ExternalDeliveryResult(delivered: true, serverMessageId: msgId, message: "Posted to \(channelLabel) on Teams")
+            let rawMsgId = resp["id"] as? String
+            let normalizedMsgId = rawMsgId.map { $0.hasPrefix("teams-msg-") ? $0 : "teams-msg-\($0)" }
+            return ExternalDeliveryResult(delivered: true, serverMessageId: normalizedMsgId, message: "Posted to \(channelLabel) on Teams")
         } catch {
             return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
         }
@@ -1404,7 +1480,24 @@ public actor M365MCPClient {
         let messages = parseTeamsMessages(rawMessages: rawMessages, threadId: threadId, myUserId: myUserId)
         guard let latest = messages.last else { return nil }
 
-        let latestRawId = latest.id.replacingOccurrences(of: "teams-msg-", with: "")
+        let latestRootPostId: String = {
+            // Graph's `reply_to_channel_message` REQUIRES a top-level root post ID (`replyToId == nil`),
+            // never a child reply ID (which returns HTTP 400/404).
+            let rootCandidates: [(id: String, date: Date)] = rawMessages.compactMap { raw in
+                guard let id = raw["id"] as? String, !id.isEmpty else { return nil }
+                if let replyTo = raw["replyToId"] as? String, !replyTo.isEmpty {
+                    return nil
+                }
+                let rawType = (raw["messageType"] as? String)?.lowercased() ?? "message"
+                guard rawType == "message" else { return nil }
+                let date = parseISO8601(raw["createdDateTime"] as? String) ?? .distantPast
+                return (id, date)
+            }
+            if let newestRoot = rootCandidates.max(by: { $0.date < $1.date }) {
+                return newestRoot.id
+            }
+            return latest.id.replacingOccurrences(of: "teams-msg-", with: "")
+        }()
         let youRepliedLast = latest.isFromUser
         let recentOthers = Array(messages.suffix(4)).filter { !$0.isFromUser }
         let mentionedYou = recentOthers.contains { textMentionsUser($0.body, displayName: myDisplayName) }
@@ -1463,7 +1556,7 @@ public actor M365MCPClient {
                 updatedAt: latest.timestamp,
                 externalId: "\(channel.teamId)|\(channel.channelId)",
                 recipientType: "channel",
-                recipientTarget: "\(channel.teamId)|\(channel.channelId)|\(latestRawId)",
+                recipientTarget: "\(channel.teamId)|\(channel.channelId)|\(latestRootPostId)",
                 webUrl: channel.webUrl
             ),
             whereLabel: "\(fullChannel) · Teams Channel",
@@ -1699,7 +1792,7 @@ public actor M365MCPClient {
     }
 
     private func ensureInitialized() async throws {
-        if mcpSessionId != nil && toolStrategy != nil { return }
+        if isInitialized && toolStrategy != nil { return }
         if let existing = initTask {
             try await existing.value
             return
@@ -1717,12 +1810,19 @@ public actor M365MCPClient {
 
             if let toolsRes = try? await self.sendRPC(method: "tools/list", params: [:]),
                let tools = toolsRes["tools"] as? [[String: Any]] {
+                try Task.checkCancellation()
                 self.setToolStrategy(Self.detectToolStrategy(from: tools))
             }
+            try Task.checkCancellation()
+            self.markInitialized()
         }
         initTask = task
         defer { initTask = nil }
         try await task.value
+    }
+
+    private func markInitialized() {
+        self.isInitialized = true
     }
 
     private func setToolStrategy(_ strategy: ToolStrategy) {
@@ -1788,9 +1888,10 @@ public actor M365MCPClient {
         }
 
         if http.statusCode == 401 && !retriedAuth {
-            try await refreshAccessToken()
-            self.mcpSessionId = nil
-            self.toolStrategy = nil
+            try await refreshAccessToken(ifStillMatching: token)
+            if method != "initialize" && method != "tools/list" {
+                try await ensureInitialized()
+            }
             return try await sendRPC(method: method, params: params, retriedAuth: true)
         }
 
@@ -1934,9 +2035,13 @@ public actor M365MCPClient {
         )
     }
 
-    private func refreshAccessToken() async throws {
+    private func refreshAccessToken(ifStillMatching failedAccessToken: String? = nil) async throws {
         if let existing = refreshTask {
             try await existing.value
+            return
+        }
+        // If a concurrent request already rotated the token while we waited, skip duplicate refresh.
+        if let failedAccessToken, let current = tokens, current.accessToken != failedAccessToken {
             return
         }
         guard let current = tokens,
@@ -1956,11 +2061,20 @@ public actor M365MCPClient {
                 "resource": current.endpointURL
             ])
             let (data, response) = try await self.session.data(for: req)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let access = json["access_token"] as? String else {
+            guard let http = response as? HTTPURLResponse else {
+                throw M365MCPError.tokenExchangeFailed("Invalid token refresh response")
+            }
+            if http.statusCode == 400 || http.statusCode == 401 {
+                // Only sign out & wipe Keychain on permanent OAuth rejection (`invalid_grant` / revoked token),
+                // NEVER on transient 429 / 5xx / VPN network blips!
                 self.signOut()
                 throw M365MCPError.notSignedIn
+            }
+            guard (200..<300).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let access = json["access_token"] as? String else {
+                let text = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+                throw M365MCPError.tokenExchangeFailed("Token refresh temporarily failed (\(http.statusCode)): \(text.prefix(160))")
             }
             let nextRefresh = (json["refresh_token"] as? String) ?? refresh
             let expiresIn = json["expires_in"] as? Double
@@ -1980,8 +2094,12 @@ public actor M365MCPClient {
     }
 
     private func applyRefreshedTokens(_ updated: StoredOAuthTokens) {
+        guard !Task.isCancelled, self.tokens?.endpointURL == updated.endpointURL else { return }
         self.didLoadStoredTokens = true
         self.tokens = updated
+        self.mcpSessionId = nil
+        self.isInitialized = false
+        self.toolStrategy = nil
         saveTokens(updated)
     }
 

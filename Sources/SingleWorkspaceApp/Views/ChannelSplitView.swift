@@ -133,6 +133,17 @@ struct ChannelSplitView: View {
                             .clipShape(Capsule())
                     }
                     .buttonStyle(DreamPressButtonStyle())
+
+                    Button {
+                        controller.toggleInlineFilter()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(p.faint)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
+                    .help("Clear filter (Esc)")
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 32)
@@ -299,6 +310,7 @@ struct ChannelSplitView: View {
                 Task { await controller.assignThread(row.id, toFolder: folderId) }
             },
             onStartNewFolder: {
+                controller.sidebarCollapsed = false
                 controller.foldersSectionExpanded = true
                 controller.isCreatingFolderInline = true
                 controller.newFolderNameInput = ""
@@ -325,7 +337,7 @@ struct ChannelSplitView: View {
                 .foregroundStyle(p.dim)
             Button {
                 if controller.m365Auth.configuredURL.isEmpty {
-                    controller.destination = .connections
+                    controller.selectConnectionsView()
                 } else {
                     Task { await controller.signInM365() }
                 }
@@ -348,17 +360,40 @@ struct ChannelSplitView: View {
         .padding(10)
     }
 
+    private var hasActiveSearchOrFilter: Bool {
+        !controller.inlineFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || controller.unreadOnlyFilter
+    }
+
     private var railEmptyState: some View {
         VStack(spacing: 6) {
             Text(emptyHeading)
                 .font(DreamFont.sans(13.5, weight: .medium))
                 .foregroundStyle(p.text)
-            Text(isTeams
-                 ? "Switch tabs above, subscribe to Channels in Connections, or press ⌘⇧R."
-                 : "Switch tabs above or press ⌘⇧R to sync.")
+            Text(hasActiveSearchOrFilter
+                 ? "Try another keyword or clear your filter."
+                 : (isTeams
+                    ? "Switch tabs above, subscribe to Channels in Connections, or press ⌘⇧R."
+                    : "Switch tabs above or press ⌘⇧R to sync."))
                 .font(DreamFont.sans(12))
                 .foregroundStyle(p.faint)
                 .multilineTextAlignment(.center)
+            if hasActiveSearchOrFilter {
+                Button("Clear filter") {
+                    controller.inlineFilterQuery = ""
+                    controller.unreadOnlyFilter = false
+                    controller.inlineFilterActive = false
+                    controller.applyLocalFilter()
+                }
+                .font(DreamFont.sans(11.5, weight: .medium))
+                .foregroundStyle(p.dim)
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .background(p.wash)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .buttonStyle(DreamPressButtonStyle())
+                .padding(.top, 4)
+            }
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -372,7 +407,7 @@ struct ChannelSplitView: View {
             ThreadDetailView(controller: controller, thread: thread, embeddedInSplit: true)
         } else {
             VStack(spacing: 12) {
-                if controller.activeBucket == .needsYou && controller.rows.isEmpty && controller.m365Auth.signedIn {
+                if controller.activeBucket == .needsYou && controller.rows.isEmpty && !hasActiveSearchOrFilter && controller.m365Auth.signedIn {
                     CopycatMark(size: 36)
                 } else {
                     SourceTile(source: channelSource, size: 32)
@@ -381,13 +416,19 @@ struct ChannelSplitView: View {
                     .font(DreamFont.sans(15.5, weight: .semibold))
                     .foregroundStyle(p.text)
                 Text(controller.rows.isEmpty
-                     ? "Everything in \(isTeams ? "Teams" : "Outlook") \(controller.activeBucket.label.lowercased()) is clear."
+                     ? emptyDetailBody
                      : "Select a conversation on the left or press J / K to browse.")
                     .font(DreamFont.sans(12.5))
                     .foregroundStyle(p.faint)
                 if controller.rows.isEmpty {
                     HStack(spacing: 8) {
-                        Button("New Message") { controller.openCompose() }
+                        if hasActiveSearchOrFilter {
+                            Button("Clear filter") {
+                                controller.inlineFilterQuery = ""
+                                controller.unreadOnlyFilter = false
+                                controller.inlineFilterActive = false
+                                controller.applyLocalFilter()
+                            }
                             .font(DreamFont.sans(12, weight: .medium))
                             .foregroundStyle(p.primaryButtonFg)
                             .padding(.horizontal, 12)
@@ -395,17 +436,28 @@ struct ChannelSplitView: View {
                             .background(p.primaryButtonBg)
                             .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
                             .buttonStyle(DreamPressButtonStyle())
-                        if isTeams {
-                            Button("Manage Channels") {
-                                controller.destination = .connections
+                        } else {
+                            Button("New Message") { controller.openCompose() }
+                                .font(DreamFont.sans(12, weight: .medium))
+                                .foregroundStyle(p.primaryButtonFg)
+                                .padding(.horizontal, 12)
+                                .frame(height: 27)
+                                .background(p.primaryButtonBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                                .buttonStyle(DreamPressButtonStyle())
+                                .help("New message (C / ⌘N)")
+                            if isTeams {
+                                Button("Manage Channels") {
+                                    controller.selectConnectionsView()
+                                }
+                                .font(DreamFont.sans(12, weight: .medium))
+                                .foregroundStyle(p.dim)
+                                .padding(.horizontal, 11)
+                                .frame(height: 27)
+                                .background(p.wash)
+                                .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                                .buttonStyle(DreamPressButtonStyle())
                             }
-                            .font(DreamFont.sans(12, weight: .medium))
-                            .foregroundStyle(p.dim)
-                            .padding(.horizontal, 11)
-                            .frame(height: 27)
-                            .background(p.wash)
-                            .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
-                            .buttonStyle(DreamPressButtonStyle())
                         }
                     }
                     .padding(.top, 2)
@@ -416,11 +468,27 @@ struct ChannelSplitView: View {
     }
 
     private var emptyHeading: String {
+        if hasActiveSearchOrFilter {
+            return "No matching conversations"
+        }
         switch controller.activeBucket {
         case .needsYou: return isTeams ? "Teams is all clear" : "Outlook is all clear"
         case .inProgress: return "Nothing waiting on others"
         case .closed: return "No completed items"
         case .hidden: return "No muted items"
+        }
+    }
+
+    private var emptyDetailBody: String {
+        if hasActiveSearchOrFilter {
+            return "No \(isTeams ? "Teams" : "Outlook") conversations match your current filter."
+        }
+        let name = isTeams ? "Teams" : "Outlook"
+        switch controller.activeBucket {
+        case .needsYou: return "Everything awaiting your reply in \(name) is clear."
+        case .inProgress: return "Nothing waiting on others in \(name)."
+        case .closed: return "No completed \(name) items yet."
+        case .hidden: return "No muted \(name) items."
         }
     }
 }
@@ -514,7 +582,7 @@ private struct ChannelSplitCard: View {
                             HStack(spacing: 3) {
                                 miniIcon("tag", active: row.folderId != nil, help: "Label (F)", action: onQuickLabel)
                                 miniIcon("clock", active: row.snoozeUntil != nil, help: "Snooze (H)", action: onSnooze)
-                                miniIcon("checkmark", active: false, help: "Done (E)", action: onMarkDone)
+                                miniIcon("checkmark", active: false, help: "Mark done (E)", action: onMarkDone)
                             }
                         } else {
                             Text(RelativeTimeFormatter.shortAge(from: row.updatedAt))
@@ -633,7 +701,7 @@ private struct ChannelSplitCard: View {
             Button("Quick label… (F)", action: onQuickLabel)
             Button("Snooze until… (H)", action: onSnooze)
             Button(row.isUnread ? "Mark as read (U)" : "Mark as unread (U)", action: onToggleUnread)
-            Button(row.isStarred ? "Remove star" : "Star (S)", action: onToggleStar)
+            Button(row.isStarred ? "Unstar (S)" : "Star (S)", action: onToggleStar)
             Menu("Move to label") {
                 ForEach(folders) { folder in
                     Button {

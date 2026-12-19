@@ -30,11 +30,22 @@ public struct KeychainStore: Sendable {
             kSecAttrAccount as String: account
         ]
 
-        SecItemDelete(query as CFDictionary)
+        // Prefer in-place SecItemUpdate first so macOS Keychain ACLs ("Always Allow") survive hourly token refreshes
+        // and we never drop the existing credential if the update fails.
+        let updateStatus = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if updateStatus == errSecSuccess {
+            removeFallback(account: account)
+            return
+        }
 
-        var attributes = query
-        attributes[kSecValueData as String] = data
-        let status = SecItemAdd(attributes as CFDictionary, nil)
+        let status: OSStatus
+        if updateStatus == errSecItemNotFound {
+            var attributes = query
+            attributes[kSecValueData as String] = data
+            status = SecItemAdd(attributes as CFDictionary, nil)
+        } else {
+            status = updateStatus
+        }
         if status == errSecSuccess {
             removeFallback(account: account)
             return

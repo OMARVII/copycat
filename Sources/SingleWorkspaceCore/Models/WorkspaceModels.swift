@@ -281,12 +281,12 @@ public struct InboxRowSummary: Identifiable, Equatable, Hashable, Sendable {
     public let channelOrWorkspace: String?
     public let projectName: String?
     public let title: String
-    public let preview: String
-    public let whyBadge: String?
+    public var preview: String
+    public var whyBadge: String?
     public let hiddenReason: String?
     public let agentHarness: AgentHarness?
     public var agentState: AgentRunState?
-    public let updatedAt: Date
+    public var updatedAt: Date
     public let orcaWorkspaceId: String?
     public let orcaTerminalId: String?
     public let branchName: String?
@@ -661,7 +661,15 @@ public enum SnoozePreset: String, CaseIterable, Identifiable, Sendable {
             comps.weekday = 2 // Monday
             comps.hour = 9
             comps.minute = 0
-            return calendar.nextDate(after: now, matching: comps, matchingPolicy: .nextTime)
+            // If it's already Monday (even before 9am), start searching from Tuesday so "Next Monday" never lands 1h from now.
+            let searchAfter: Date = {
+                if calendar.component(.weekday, from: now) == 2,
+                   let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) {
+                    return tomorrowStart
+                }
+                return now
+            }()
+            return calendar.nextDate(after: searchAfter, matching: comps, matchingPolicy: .nextTime)
                 ?? now.addingTimeInterval(7 * 86_400)
         }
     }

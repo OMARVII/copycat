@@ -16,20 +16,44 @@ struct CommandPaletteView: View {
 
     private var commands: [PaletteCommand] {
         let all: [PaletteCommand] = [
-            PaletteCommand(id: "cmd-compose", label: "New Message (Email or Teams)…", hotkey: "C") {
+            PaletteCommand(id: "cmd-compose", label: "New message (Email or Teams)…", hotkey: "C") {
                 controller.closePalette()
                 controller.openCompose()
             },
-            PaletteCommand(id: "cmd-new-agent", label: "New Orca Worktree Agent…", hotkey: "⌘⇧T") {
+            PaletteCommand(id: "cmd-new-agent", label: "New Orca worktree agent…", hotkey: "⌘⇧T") {
                 controller.closePalette()
                 controller.openNewAgentModal()
             },
-            PaletteCommand(id: "cmd-agent-diff", label: "Review Agent Git Diff", hotkey: "D") {
+            PaletteCommand(id: "cmd-agent-diff", label: "Review agent Git Diff", hotkey: "D") {
                 controller.closePalette()
-                if controller.activeThread?.summary.source == .orca {
-                    controller.selectAgentTab(.diff)
-                } else {
-                    controller.destination = .agents
+                let targetId = (controller.activeThread?.summary.source == .orca ? controller.activeThread?.id : nil)
+                    ?? controller.selectedOrcaSessionId
+                    ?? controller.filteredOrcaSessions.first?.id
+                    ?? controller.orcaSessions.first?.id
+                controller.selectAgentsView()
+                controller.orcaViewMode = .agentChats
+                if let targetId {
+                    controller.selectedOrcaSessionId = targetId
+                    Task {
+                        await controller.openThread(id: targetId, forceLoad: true)
+                        controller.selectAgentTab(.diff)
+                    }
+                }
+            },
+            PaletteCommand(id: "cmd-agent-terminal", label: "Open agent Terminal", hotkey: "T") {
+                controller.closePalette()
+                let targetId = (controller.activeThread?.summary.source == .orca ? controller.activeThread?.id : nil)
+                    ?? controller.selectedOrcaSessionId
+                    ?? controller.filteredOrcaSessions.first?.id
+                    ?? controller.orcaSessions.first?.id
+                controller.selectAgentsView()
+                controller.orcaViewMode = .agentChats
+                if let targetId {
+                    controller.selectedOrcaSessionId = targetId
+                    Task {
+                        await controller.openThread(id: targetId, forceLoad: true)
+                        controller.selectAgentTab(.terminal)
+                    }
                 }
             },
             PaletteCommand(id: "cmd-inbox", label: "Go to All Inbox", hotkey: "⌘1") {
@@ -46,17 +70,17 @@ struct CommandPaletteView: View {
             },
             PaletteCommand(id: "cmd-agents", label: "Go to Agents (grouped by project)", hotkey: "⌘4") {
                 controller.closePalette()
-                controller.showOnboarding = false
-                controller.destination = .agents
+                controller.selectAgentsView()
             },
             PaletteCommand(id: "cmd-connections", label: "Manage Connections & Channels", hotkey: "⌘5") {
                 controller.closePalette()
-                controller.showOnboarding = false
-                controller.destination = .connections
+                controller.selectConnectionsView()
             },
-            PaletteCommand(id: "cmd-handoff", label: "Hand off thread to Orca Agent…", hotkey: "A") {
+            PaletteCommand(id: "cmd-handoff", label: "Hand off thread to Orca agent…", hotkey: "A") {
                 controller.closePalette()
-                controller.openAgentHandoff()
+                if controller.destination == .inbox || controller.isSplitChannelDestination {
+                    controller.openAgentHandoff()
+                }
             },
             PaletteCommand(id: "cmd-snooze", label: "Snooze selected conversation…", hotkey: "H") {
                 controller.closePalette()
@@ -66,7 +90,7 @@ struct CommandPaletteView: View {
                 controller.closePalette()
                 controller.openQuickLabelPicker()
             },
-            PaletteCommand(id: "cmd-unread", label: "Toggle Read / Unread", hotkey: "U") {
+            PaletteCommand(id: "cmd-unread", label: "Toggle read / unread", hotkey: "U") {
                 controller.closePalette()
                 Task { await controller.toggleUnread() }
             },
@@ -74,7 +98,7 @@ struct CommandPaletteView: View {
                 controller.closePalette()
                 controller.toggleInlineFilter()
             },
-            PaletteCommand(id: "cmd-new-folder", label: "New Label / Folder…", hotkey: "⌘⇧N") {
+            PaletteCommand(id: "cmd-new-folder", label: "New label…", hotkey: "⌘⇧N") {
                 controller.closePalette()
                 controller.sidebarCollapsed = false
                 controller.foldersSectionExpanded = true
@@ -85,22 +109,21 @@ struct CommandPaletteView: View {
                 controller.closePalette()
                 controller.selectStarred()
             },
-            PaletteCommand(id: "cmd-group-toggle", label: "Toggle Inbox Grouping (\(controller.inboxGroupingMode == .bySource ? "Timeline" : "By Source"))", hotkey: "") {
+            PaletteCommand(id: "cmd-group-toggle", label: "Switch inbox grouping (\(controller.inboxGroupingMode == .bySource ? "Timeline" : "By Source"))", hotkey: "") {
                 controller.closePalette()
                 controller.selectInboxRoot()
                 controller.inboxGroupingMode = (controller.inboxGroupingMode == .bySource) ? .chronological : .bySource
             },
-            PaletteCommand(id: "cmd-orca-mode", label: "Switch Agent view (\(controller.orcaViewMode == .agentChats ? "Unified Flow" : "By Project"))", hotkey: "⌘⇧O") {
+            PaletteCommand(id: "cmd-orca-mode", label: "Switch Agents view (\(controller.orcaViewMode == .agentChats ? "Unified Flow" : "By Project"))", hotkey: "⌘⇧O") {
                 controller.closePalette()
-                controller.showOnboarding = false
-                controller.destination = .agents
+                controller.selectAgentsView()
                 controller.toggleOrcaViewMode()
             },
             PaletteCommand(id: "cmd-sync", label: "Sync Orca, Teams & Outlook", hotkey: "⌘⇧R") {
                 controller.closePalette()
                 Task { await controller.syncAllNow() }
             },
-            PaletteCommand(id: "cmd-star", label: "Star / Unstar selected", hotkey: "S") {
+            PaletteCommand(id: "cmd-star", label: "Star / unstar selected", hotkey: "S") {
                 controller.closePalette()
                 Task { await controller.toggleStar() }
             },
@@ -108,7 +131,11 @@ struct CommandPaletteView: View {
                 controller.closePalette()
                 Task { await controller.markDone() }
             },
-            PaletteCommand(id: "cmd-undo", label: "Undo", hotkey: "Z") {
+            PaletteCommand(id: "cmd-mute", label: "Mute selected conversation", hotkey: "L") {
+                controller.closePalette()
+                Task { await controller.snoozeLater() }
+            },
+            PaletteCommand(id: "cmd-undo", label: "Undo last action", hotkey: "Z") {
                 controller.closePalette()
                 Task { await controller.undoLastAction() }
             },
@@ -122,8 +149,7 @@ struct CommandPaletteView: View {
             },
             PaletteCommand(id: "cmd-settings", label: "Settings", hotkey: "⌘,") {
                 controller.closePalette()
-                controller.showOnboarding = false
-                controller.destination = .settings
+                controller.selectSettingsView()
             }
         ] + controller.folders.map { folder in
             PaletteCommand(id: "cmd-folder-\(folder.id)", label: "Label: \(folder.name)", hotkey: "") {

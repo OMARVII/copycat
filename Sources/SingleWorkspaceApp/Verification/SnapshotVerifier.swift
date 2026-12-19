@@ -152,7 +152,7 @@ enum SnapshotVerifier {
         if stressTest {
             controller.destination = .inbox
             controller.selectInboxRoot()
-            controller.pendingOAuthURL = URL(string: "https://auth.acme.example.com/oauth/authorize?client_id=single-workspace&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback&code_challenge_method=S256")
+            controller.pendingOAuthURL = URL(string: "https://auth.acme.example.com/oauth/authorize?client_id=copycat&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback&code_challenge_method=S256")
             controller.isOAuthModalVisible = true
             await capture("09-oauth-signin-modal.png")
             controller.isOAuthModalVisible = false
@@ -233,6 +233,27 @@ enum SnapshotVerifier {
                 )
                 controller.selectedDiffFilePath = "Sources/Auth/OAuthRefreshCoordinator.swift"
                 await capture("16-agent-diff-review.png")
+
+                // 21. Agent Diff Review (Dark Mode)
+                controller.themeMode = .dark
+                window.appearance = NSAppearance(named: .darkAqua)
+                await capture("21-agent-diff-review-dark.png")
+
+                // 30. Decision Gate + Full Terminal Tab (Light)
+                controller.themeMode = .light
+                window.appearance = NSAppearance(named: .aqua)
+                controller.orcaPendingGates = [
+                    OrcaDecisionGate(
+                        id: "gate-demo-1",
+                        title: "Production rollout check",
+                        prompt: "All 14 contract tests and OAuth 401 stress benchmarks passed. Approve merging PR #418 to main?",
+                        worktreeId: "ws-api",
+                        status: "pending"
+                    )
+                ]
+                controller.activeAgentTab = .terminal
+                await capture("30-agent-decision-gate-terminal.png")
+                controller.orcaPendingGates = []
                 controller.activeAgentTab = .chat
                 controller.activeWorktreeDiff = nil
             }
@@ -240,6 +261,104 @@ enum SnapshotVerifier {
             controller.openNewAgentModal()
             await capture("17-new-orca-agent-modal.png")
             controller.closeNewAgentModal()
+
+            // 18. All Inbox (Dark Mode)
+            controller.themeMode = .dark
+            window.appearance = NSAppearance(named: .darkAqua)
+            controller.selectInboxRoot()
+            await capture("18-inbox-dark.png")
+
+            // 19. Outlook Split (Dark Mode)
+            controller.selectOutlookView()
+            if let firstOutlook = controller.rows.first?.id {
+                await controller.openThread(id: firstOutlook)
+                controller.activeThreadAttachments = [
+                    MailAttachmentSummary(id: "att-1", name: "Q4-Edge-Latency-Report.pdf", sizeBytes: 438_200, contentType: "application/pdf")
+                ]
+            }
+            await capture("19-outlook-split-dark.png")
+
+            // 20. Teams Split (Dark Mode)
+            controller.selectTeamsView()
+            if let firstTeams = controller.rows.first?.id {
+                await controller.openThread(id: firstTeams)
+            }
+            await capture("20-teams-split-dark.png")
+
+            // 22 & 23. Settings (Light & Dark)
+            controller.selectSettingsView()
+            await capture("23-settings-dark.png")
+            controller.themeMode = .light
+            window.appearance = NSAppearance(named: .aqua)
+            await capture("22-settings-light.png")
+
+            // 24. Connections (Dark Mode)
+            controller.themeMode = .dark
+            window.appearance = NSAppearance(named: .darkAqua)
+            controller.selectConnectionsView()
+            await capture("24-connections-dark.png")
+
+            // 25 & 26. Keyboard Shortcuts Overlay (Light & Dark)
+            controller.selectInboxRoot()
+            controller.showShortcutsOverlay = true
+            await capture("26-shortcuts-help-dark.png")
+            controller.themeMode = .light
+            window.appearance = NSAppearance(named: .aqua)
+            await capture("25-shortcuts-help-light.png")
+            controller.showShortcutsOverlay = false
+
+            // 27. Inbox Zero Empty State (Done tab with 0 items)
+            controller.selectInboxRoot()
+            controller.selectBucket(.closed)
+            await capture("27-inbox-zero-light.png")
+            controller.selectBucket(.needsYou)
+
+            // 31. Timeline Grouping + Inline Quick Filter (`/`) + Unread Pill
+            controller.inboxGroupingMode = .chronological
+            controller.inlineFilterActive = true
+            controller.inlineFilterQuery = "OAuth"
+            controller.applyLocalFilter()
+            await capture("31-inbox-timeline-filter-light.png")
+            controller.inlineFilterActive = false
+            controller.inlineFilterQuery = ""
+            controller.inboxGroupingMode = .bySource
+            controller.applyLocalFilter()
+
+            // 28 & 29. Native Menu Bar Popover (Light & Dark)
+            func captureMenuBar(_ filename: String, dark: Bool) async {
+                controller.themeMode = dark ? .dark : .light
+                let popSize = NSSize(width: 336, height: 420)
+                let popWin = NSWindow(
+                    contentRect: NSRect(origin: .zero, size: popSize),
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                popWin.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                let popHost = NSHostingView(rootView: MenuBarPopoverView(controller: controller))
+                popHost.frame = NSRect(origin: .zero, size: popSize)
+                popWin.contentView = popHost
+                popHost.needsLayout = true
+                popHost.layoutSubtreeIfNeeded()
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                popHost.layoutSubtreeIfNeeded()
+                let fitHeight = min(520, max(280, popHost.fittingSize.height))
+                let fittedSize = NSSize(width: 336, height: fitHeight)
+                popWin.setContentSize(fittedSize)
+                popHost.frame = NSRect(origin: .zero, size: fittedSize)
+                popHost.layoutSubtreeIfNeeded()
+                autoreleasepool {
+                    let b = popHost.bounds
+                    guard let rep = popHost.bitmapImageRepForCachingDisplay(in: b) else { return }
+                    popHost.cacheDisplay(in: b, to: rep)
+                    guard let data = rep.representation(using: .png, properties: [:]) else { return }
+                    try? data.write(to: outDir.appendingPathComponent(filename))
+                }
+            }
+            await captureMenuBar("28-menubar-popover-light.png", dark: false)
+            await captureMenuBar("29-menubar-popover-dark.png", dark: true)
+            controller.themeMode = .light
+            window.appearance = NSAppearance(named: .aqua)
 
             await populateBreakUIFixture(controller: controller)
             controller.destination = .inbox
