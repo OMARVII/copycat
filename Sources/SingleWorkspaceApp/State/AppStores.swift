@@ -2741,6 +2741,7 @@ public final class WorkspaceController {
     ) async {
         closeNewAgentModal()
         closeAgentHandoff()
+        showToast(ToastPayload(message: "Creating worktree \"\(name)\"… this can take a minute"))
         let created = await orcaBridge.createWorktreeAgent(
             repoId: repoId,
             name: name,
