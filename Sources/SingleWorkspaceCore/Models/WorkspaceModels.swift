@@ -781,7 +781,7 @@ public struct DraftOption: Identifiable, Equatable, Sendable {
 }
 
 public struct ThreadDetail: Identifiable, Equatable, Sendable {
-    public let summary: InboxRowSummary
+    public var summary: InboxRowSummary
     public let whereLabel: String
     public let statusCallout: String?
     public let agentAskTitle: String?

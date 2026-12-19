@@ -303,6 +303,8 @@ public final class WorkspaceController {
 
     // Per-thread unsent reply drafts & persistent 20-entry triage undo stack
     private var unsentDrafts: [String: String] = [:]
+    /// The conversation whose text the composer holds. Nil while the next one is still loading.
+    private var composerThreadId: String? = nil
     private var undoStack: [UndoEntry] = []
     private var knownNotifiedRowStamps: [String: Double] = [:]
     private var didSeedNotificationBaseline: Bool = false
@@ -1439,13 +1441,13 @@ public final class WorkspaceController {
     // MARK: - Sub-Millisecond Thread Hydration + Live Working-Agent Auto-Terminal
 
     private func saveCurrentUnsentDraft() {
-        guard let prevId = openThreadId else { return }
-        let isAgent = activeThread?.summary.source == .orca
-        let current = isAgent ? agentReplyText : draftText
+        // Between two conversations the composer is empty, and saving that would erase the stored draft.
+        guard let thread = activeThread, thread.id == composerThreadId else { return }
+        let current = thread.summary.source == .orca ? agentReplyText : draftText
         if current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            unsentDrafts.removeValue(forKey: prevId)
+            unsentDrafts.removeValue(forKey: thread.id)
         } else {
-            unsentDrafts[prevId] = current
+            unsentDrafts[thread.id] = current
         }
     }
 
@@ -1453,8 +1455,13 @@ public final class WorkspaceController {
         if !forceLoad && openThreadId == id && activeThread?.id == id {
             return
         }
-        if openThreadId != id {
+        if composerThreadId != id {
             saveCurrentUnsentDraft()
+            composerThreadId = nil
+            composerExpanded = false
+            outlookReplyAll = false
+            agentReplyText = ""
+            draftText = ""
         }
         // Reset per-agent inspector tabs & git diff whenever switching to a different active thread
         // (even when `jumpToThread` pre-set `openThreadId = id` synchronously before calling `openThread`).
@@ -1467,12 +1474,8 @@ public final class WorkspaceController {
         activeTerminalPollTask?.cancel()
         openThreadId = id
         selectedThreadId = id
-        composerExpanded = false
-        outlookReplyAll = false
         activeThreadAttachments = []
         isHydratingThread = false
-        agentReplyText = ""
-        draftText = ""
 
         // 1. Instant <0.5ms swap from bounded RAM cache when warm
         if let cached = detailCache[id] {
@@ -1481,11 +1484,12 @@ public final class WorkspaceController {
         }
 
         let wasUnread = allWorkRows.first(where: { $0.id == id })?.isUnread ?? false
-        try? await database.markRead(threadId: id)
-        guard let detail = try? await database.fetchThreadDetail(id: id) else { return }
+        guard var detail = try? await database.fetchThreadDetail(id: id) else { return }
         // Stale-load guard: if the user switched threads or pressed Esc during the async read, discard stale result.
+        // A conversation that was only skipped past also stays unread.
         guard openThreadId == id else { return }
 
+        detail.summary.isUnread = false
         cacheDetail(detail)
         activeThread = detail
         if let idx = visibleOrderedRows.firstIndex(where: { $0.id == id }) {
@@ -1493,10 +1497,12 @@ public final class WorkspaceController {
         }
         restoreDraft(for: detail)
 
+        try? await database.markRead(threadId: id)
         if let idx = allWorkRows.firstIndex(where: { $0.id == id }), allWorkRows[idx].isUnread {
             allWorkRows[idx].isUnread = false
             applyLocalFilter()
         }
+        guard openThreadId == id else { return }
 
         // 2. For Orca sessions that are actively working OR have no assistant summary yet,
         //    auto-expand & stream cleaned terminal output so the right pane is NEVER a blank void!
@@ -1517,6 +1523,7 @@ public final class WorkspaceController {
 
         // 3. Lazy background hydration of full Outlook body/To/CC/Attachments, two-way read sync, or latest Teams chat/channel messages
         if detail.summary.source == .outlook, let msgId = detail.summary.externalId, await m365MCP.isSignedIn() {
+            guard openThreadId == id else { return }
             isHydratingThread = true
             Task { [weak self] in
                 guard let self else { return }
@@ -1620,6 +1627,9 @@ public final class WorkspaceController {
     }
 
     private func restoreDraft(for detail: ThreadDetail) {
+        // Already there: the user may have typed since.
+        guard composerThreadId != detail.id else { return }
+        composerThreadId = detail.id
         if let saved = unsentDrafts[detail.id], !saved.isEmpty {
             if detail.summary.source == .orca {
                 agentReplyText = saved
@@ -1633,6 +1643,7 @@ public final class WorkspaceController {
 
     public func closeThread() {
         saveCurrentUnsentDraft()
+        composerThreadId = nil
         activeTerminalPollTask?.cancel()
         openThreadId = nil
         activeThread = nil
@@ -2115,7 +2126,7 @@ public final class WorkspaceController {
     // Strict zero-fake-send rule: NEVER marks a message delivered unless the real API / CLI confirms it.
 
     public func sendHumanReply() async {
-        guard let thread = activeThread else { return }
+        guard let thread = activeThread, thread.id == openThreadId else { return }
         let useReplyAll = outlookReplyAll
         await enqueueHumanReply(thread: thread, text: draftText, replyAll: useReplyAll, clearComposerDraft: true)
     }
@@ -2154,8 +2165,11 @@ public final class WorkspaceController {
         let mcp = self.m365MCP
 
         if clearComposerDraft {
-            draftText = ""
-            outlookReplyAll = false
+            // The checks above take a moment, and the composer may hold another conversation or more text by now.
+            if composerThreadId == thread.id && draftText == text {
+                draftText = ""
+                outlookReplyAll = false
+            }
             unsentDrafts.removeValue(forKey: thread.id)
         }
         showKeyHUD("⌘↵", "Sending in 5s")
