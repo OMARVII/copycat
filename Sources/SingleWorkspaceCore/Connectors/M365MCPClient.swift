@@ -205,6 +205,7 @@ public enum M365MCPError: Error, LocalizedError, Sendable {
     case oauthRegistrationFailed(String)
     case oauthCancelledOrTimedOut(String)
     case tokenExchangeFailed(String)
+    case sessionRefreshUnavailable
     case rpcFailed(String)
     case serverToolError(String)
 
@@ -217,6 +218,7 @@ public enum M365MCPError: Error, LocalizedError, Sendable {
         case .oauthRegistrationFailed(let m): "OAuth client registration failed: \(m)"
         case .oauthCancelledOrTimedOut(let m): "Sign-in did not complete: \(m)"
         case .tokenExchangeFailed(let m): "OAuth token exchange failed: \(m)"
+        case .sessionRefreshUnavailable: "Your Microsoft 365 server can't renew the session right now. You're still signed in, and Copycat will try again."
         case .rpcFailed(let m): "MCP request failed: \(m)"
         case .serverToolError(let m): m
         }
@@ -2238,19 +2240,17 @@ public actor M365MCPClient {
             ])
             let (data, response) = try await self.session.data(for: req)
             guard let http = response as? HTTPURLResponse else {
-                throw M365MCPError.tokenExchangeFailed("Invalid token refresh response")
+                throw M365MCPError.sessionRefreshUnavailable
             }
-            if http.statusCode == 400 || http.statusCode == 401 {
-                // Only sign out & wipe Keychain on permanent OAuth rejection (`invalid_grant` / revoked token),
-                // NEVER on transient 429 / 5xx / VPN network blips!
+            // Tokens are deleted only when the server rejects them. An outage must not force a new sign-in.
+            if Self.isRefreshRejected(statusCode: http.statusCode, body: data) {
                 self.signOut()
                 throw M365MCPError.notSignedIn
             }
             guard (200..<300).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let access = json["access_token"] as? String else {
-                let text = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-                throw M365MCPError.tokenExchangeFailed("Token refresh temporarily failed (\(http.statusCode)): \(text.prefix(160))")
+                throw M365MCPError.sessionRefreshUnavailable
             }
             let nextRefresh = (json["refresh_token"] as? String) ?? refresh
             let expiresIn = json["expires_in"] as? Double
@@ -2267,6 +2267,14 @@ public actor M365MCPClient {
         refreshTask = task
         defer { refreshTask = nil }
         try await task.value
+    }
+
+    /// Whether a failed refresh means the session is over (RFC 6749 §5.2) rather than the server being unavailable.
+    static func isRefreshRejected(statusCode: Int, body: Data) -> Bool {
+        guard statusCode == 400 || statusCode == 401 else { return false }
+        let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        guard let code = json?["error"] as? String else { return true }
+        return !["temporarily_unavailable", "server_error", "slow_down"].contains(code)
     }
 
     private func applyRefreshedTokens(_ updated: StoredOAuthTokens) {
