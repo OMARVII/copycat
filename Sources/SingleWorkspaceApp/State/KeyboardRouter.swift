@@ -54,6 +54,10 @@ final class KeyboardRouter {
                 controller.closeCompose()
                 return true
             }
+            if controller.isNewAgentModalOpen {
+                controller.closeNewAgentModal()
+                return true
+            }
             if controller.handoffSourceThread != nil {
                 controller.closeAgentHandoff()
                 return true
@@ -134,11 +138,15 @@ final class KeyboardRouter {
                 return true
             }
         }
+        if flags == [.command, .shift] && chars == "t" {
+            controller.openNewAgentModal()
+            return true
+        }
 
         // 4. Strictly surface-scoped `⌘↵` Send (NEVER falls through to a hidden thread!)
         if flags == .command && event.keyCode == 36 {
             // Let modal sheets handle their own `.keyboardShortcut(.return, modifiers: .command)`
-            if controller.isComposeOpen || controller.handoffSourceThread != nil {
+            if controller.isComposeOpen || controller.handoffSourceThread != nil || controller.isNewAgentModalOpen {
                 return false
             }
             if controller.hasAnyModalOpen {
@@ -277,6 +285,20 @@ final class KeyboardRouter {
         case "a":
             if let thread = controller.activeThread, thread.summary.source != .orca {
                 controller.openAgentHandoff(for: thread)
+                return true
+            }
+            return false
+        case "d":
+            if let thread = controller.activeThread, thread.summary.source == .orca {
+                controller.selectAgentTab(controller.activeAgentTab == .diff ? .chat : .diff)
+                controller.showKeyHUD("D", controller.activeAgentTab == .diff ? "Git Diff" : "Chat")
+                return true
+            }
+            return false
+        case "t":
+            if let thread = controller.activeThread, thread.summary.source == .orca {
+                controller.selectAgentTab(controller.activeAgentTab == .terminal ? .chat : .terminal)
+                controller.showKeyHUD("T", controller.activeAgentTab == .terminal ? "Terminal" : "Chat")
                 return true
             }
             return false

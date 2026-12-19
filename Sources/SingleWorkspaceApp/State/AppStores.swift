@@ -120,6 +120,7 @@ public final class WorkspaceController {
     public var snoozeTargetRow: InboxRowSummary? = nil
     public var handoffSourceThread: ThreadDetail? = nil
     public var isComposeOpen: Bool = false
+    public var isNewAgentModalOpen: Bool = false
     public var collapsedInboxSections: Set<String> = []
 
     // Inline Quick Filter (`/`) + Unread Filter + Daily Triage Counter
@@ -147,8 +148,27 @@ public final class WorkspaceController {
     public var composerExpanded: Bool = false
     public var focusComposerToken: Int = 0
     public var agentReplyText: String = ""
+    public enum AgentDetailTab: String, CaseIterable, Identifiable, Sendable {
+        case chat
+        case diff
+        case terminal
+
+        public var id: String { rawValue }
+        public var label: String {
+            switch self {
+            case .chat: "Chat"
+            case .diff: "Diff"
+            case .terminal: "Terminal"
+            }
+        }
+    }
+
     public var showRawTerminal: Bool = false
     public var isLoadingTerminal: Bool = false
+    public var activeAgentTab: AgentDetailTab = .chat
+    public var activeWorktreeDiff: OrcaWorktreeDiffSnapshot? = nil
+    public var selectedDiffFilePath: String? = nil
+    public var isLoadingWorktreeDiff: Bool = false
     public var sendingThreadIds: Set<String> = []
 
     public func isSending(threadId: String) -> Bool {
@@ -174,7 +194,7 @@ public final class WorkspaceController {
     public var hasAnyModalOpen: Bool {
         isPaletteOpen || isOAuthModalVisible || quickLabelTargetRow != nil
             || snoozeTargetRow != nil || handoffSourceThread != nil
-            || isComposeOpen || showShortcutsOverlay || showOnboarding
+            || isComposeOpen || isNewAgentModalOpen || showShortcutsOverlay || showOnboarding
     }
 
     public var nextUpcomingMeeting: CalendarEventSummary? {
@@ -196,6 +216,8 @@ public final class WorkspaceController {
     public var orcaAgentFilter: OrcaAgentFilter = .active
     public var orcaProjects: [OrcaProjectGroup] = []
     public var orcaSessions: [InboxRowSummary] = []
+    public var orcaPendingGates: [OrcaDecisionGate] = []
+    public var orcaAutomations: [OrcaAutomationSummary] = []
     public var collapsedProjectNames: Set<String> = []
     public var selectedOrcaSessionId: String? = nil
     public var unifiedReplyTargetId: String? = nil
@@ -371,6 +393,7 @@ public final class WorkspaceController {
         snoozeTargetRow = nil
         handoffSourceThread = nil
         isComposeOpen = false
+        isNewAgentModalOpen = false
         showShortcutsOverlay = false
     }
 
@@ -1068,6 +1091,7 @@ public final class WorkspaceController {
         return orderedNames.compactMap { name in
             guard let list = byProject[name], !list.isEmpty else { return nil }
             let sorted = list.sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
                 let lActive = (lhs.agentState == .working || lhs.agentState == .blocked) ? 2 : (lhs.replyState == .needsYourReply ? 1 : 0)
                 let rActive = (rhs.agentState == .working || rhs.agentState == .blocked) ? 2 : (rhs.replyState == .needsYourReply ? 1 : 0)
                 if lActive != rActive { return lActive > rActive }
@@ -1235,8 +1259,13 @@ public final class WorkspaceController {
     }
 
     public func openThread(id: String) async {
-        if openThreadId != id {
+        let isSwitchingThread = (openThreadId != id)
+        if isSwitchingThread {
             saveCurrentUnsentDraft()
+            activeAgentTab = .chat
+            activeWorktreeDiff = nil
+            selectedDiffFilePath = nil
+            isLoadingWorktreeDiff = false
         }
         activeTerminalPollTask?.cancel()
         openThreadId = id
@@ -1770,6 +1799,12 @@ public final class WorkspaceController {
         if snapshot.projects != orcaProjects {
             orcaProjects = snapshot.projects
         }
+        if snapshot.gates != orcaPendingGates {
+            orcaPendingGates = snapshot.gates
+        }
+        if snapshot.automations != orcaAutomations {
+            orcaAutomations = snapshot.automations
+        }
 
         if snapshot.runtimeRunning {
             let fRules = (try? await database.fetchFolderRules()) ?? []
@@ -1891,7 +1926,15 @@ public final class WorkspaceController {
                 orcaWorkspaceId: s.worktreeId,
                 orcaTerminalId: s.terminalHandle,
                 branchName: s.branch,
-                toolActivity: toolActivity
+                toolActivity: toolActivity,
+                worktreePath: s.path.isEmpty ? nil : s.path,
+                workspaceStatus: s.workspaceStatus,
+                worktreeComment: s.worktreeComment,
+                stateStartedAt: s.stateStartedAt,
+                linkedIssueLabel: s.linkedIssueLabel,
+                linkedIssueUrl: s.linkedIssueUrl,
+                isPinned: s.isPinned,
+                parentPaneKey: s.parentPaneKey
             ),
             whereLabel: whereLabel,
             statusCallout: toolActivity,
@@ -1904,6 +1947,197 @@ public final class WorkspaceController {
         if !focused {
             showToast(ToastPayload(message: "Could not focus Orca tab", isError: true))
         }
+    }
+
+    // MARK: - Orca ADE Controls (Diff Review, Worktree Status/Comments, New Worktree Agent, Gates, Automations)
+
+    public func selectAgentTab(_ tab: AgentDetailTab) {
+        activeAgentTab = tab
+        guard let thread = activeThread, thread.summary.source == .orca else { return }
+        switch tab {
+        case .chat:
+            break
+        case .diff:
+            Task { await refreshActiveWorktreeDiff(force: activeWorktreeDiff == nil) }
+        case .terminal:
+            showRawTerminal = true
+            Task { await loadTerminalOutputIfNeeded(for: thread) }
+        }
+    }
+
+    public func refreshActiveWorktreeDiff(force: Bool = true) async {
+        guard let thread = activeThread, thread.summary.source == .orca else { return }
+        guard let path = thread.summary.worktreePath, !path.isEmpty else {
+            activeWorktreeDiff = OrcaWorktreeDiffSnapshot(
+                worktreePath: "",
+                branch: thread.summary.branchName,
+                files: [],
+                totalAdditions: 0,
+                totalDeletions: 0,
+                errorMessage: "No local git worktree path reported for this session."
+            )
+            return
+        }
+        if !force, let existing = activeWorktreeDiff, existing.worktreePath == path {
+            return
+        }
+        isLoadingWorktreeDiff = true
+        let targetId = thread.id
+        let branch = thread.summary.branchName
+        let snapshot = await orcaBridge.loadWorktreeDiff(path: path, branch: branch)
+        guard openThreadId == targetId else { return }
+        isLoadingWorktreeDiff = false
+        activeWorktreeDiff = snapshot
+        if selectedDiffFilePath == nil || !snapshot.files.contains(where: { $0.path == selectedDiffFilePath }) {
+            selectedDiffFilePath = snapshot.files.first?.path
+        }
+    }
+
+    /// Pre-fills the agent composer with exact file context from Diff Review (strictly zero auto-send!).
+    public func commentOnChangedFile(_ file: OrcaChangedFile) {
+        let prefix = "In `\(file.path)` (+\(file.additions)/-\(file.deletions)): "
+        if agentReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            agentReplyText = prefix
+        } else if !agentReplyText.contains(file.path) {
+            agentReplyText += "\n\(prefix)"
+        }
+        activeAgentTab = .chat
+        focusReplyComposer()
+    }
+
+    public func openChangedDiffInOrca(worktreeId: String?) async {
+        let ok = await orcaBridge.openChangedDiffInOrca(worktreeId: worktreeId)
+        if !ok {
+            showToast(ToastPayload(message: "Could not open diff in Orca", isError: true))
+        }
+    }
+
+    public func updateWorktreeStatus(threadId: String, worktreeId: String, status: OrcaWorkspaceStatus) async {
+        try? await database.updateOrcaWorktreeMetadata(worktreeId: worktreeId, workspaceStatus: status.rawValue, comment: nil)
+        invalidateDetailCache(id: threadId)
+        await reloadAll()
+        if let refreshed = try? await database.fetchThreadDetail(id: threadId), openThreadId == threadId {
+            cacheDetail(refreshed)
+            activeThread = refreshed
+        }
+        let res = await orcaBridge.setWorktreeMetadata(worktreeId: worktreeId, workspaceStatus: status.rawValue)
+        showToast(ToastPayload(
+            message: res.delivered ? "Status set to \(status.label) in Orca" : res.message,
+            isError: !res.delivered
+        ))
+    }
+
+    public func updateWorktreeComment(threadId: String, worktreeId: String, comment: String) async {
+        let trimmed = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        try? await database.updateOrcaWorktreeMetadata(worktreeId: worktreeId, workspaceStatus: nil, comment: trimmed)
+        invalidateDetailCache(id: threadId)
+        await reloadAll()
+        if let refreshed = try? await database.fetchThreadDetail(id: threadId), openThreadId == threadId {
+            cacheDetail(refreshed)
+            activeThread = refreshed
+        }
+        let res = await orcaBridge.setWorktreeMetadata(worktreeId: worktreeId, comment: trimmed)
+        showToast(ToastPayload(
+            message: res.delivered ? "Saved checkpoint comment in Orca" : res.message,
+            isError: !res.delivered
+        ))
+    }
+
+    public func openNewAgentModal() {
+        dismissAllOverlays()
+        withAnimation(DreamMotion.modalEnter) {
+            isNewAgentModalOpen = true
+        }
+    }
+
+    public func closeNewAgentModal() {
+        withAnimation(DreamMotion.modalExit) {
+            isNewAgentModalOpen = false
+        }
+    }
+
+    public func spawnNewOrcaAgent(
+        repoId: String,
+        name: String,
+        agent: OrcaSpawnAgentChoice,
+        prompt: String,
+        comment: String? = nil,
+        linkedHumanThreadId: String? = nil
+    ) async {
+        closeNewAgentModal()
+        closeAgentHandoff()
+        let res = await orcaBridge.createWorktreeAgent(
+            repoId: repoId,
+            name: name,
+            agent: agent,
+            prompt: prompt,
+            comment: comment
+        )
+        showToast(ToastPayload(message: res.message, isError: !res.delivered))
+        if res.delivered {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                await self?.syncOrcaLive(silent: true)
+                if let humanId = linkedHumanThreadId,
+                   let self,
+                   let newest = self.orcaSessions.first(where: { $0.title.localizedCaseInsensitiveContains(name) || ($0.branchName?.localizedCaseInsensitiveContains(name) ?? false) }) {
+                    try? await self.database.linkThreads(humanThreadId: humanId, agentThreadId: newest.id)
+                    await self.reloadAll()
+                }
+            }
+        }
+    }
+
+    public func pendingGates(for thread: ThreadDetail) -> [OrcaDecisionGate] {
+        guard thread.summary.source == .orca else { return [] }
+        return orcaPendingGates.filter { gate in
+            if let wt = gate.worktreeId, let threadWt = thread.summary.orcaWorkspaceId, wt == threadWt {
+                return true
+            }
+            return gate.worktreeId == nil
+        }
+    }
+
+    public func resolveOrcaDecisionGate(gateId: String, resolution: String) async {
+        let res = await orcaBridge.resolveDecisionGate(gateId: gateId, resolution: resolution)
+        if res.delivered {
+            orcaPendingGates.removeAll { $0.id == gateId }
+            showToast(ToastPayload(message: "Resolved decision gate in Orca"))
+            Task { await syncOrcaLive(silent: true) }
+        } else {
+            showToast(ToastPayload(message: res.message, isError: true))
+        }
+    }
+
+    public func runOrcaAutomation(_ automation: OrcaAutomationSummary) async {
+        let res = await orcaBridge.runAutomation(id: automation.id, name: automation.name)
+        showToast(ToastPayload(message: res.message, isError: !res.delivered))
+        if res.delivered {
+            Task {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                await syncOrcaLive(silent: true)
+            }
+        }
+    }
+
+    /// Formats Orca-style run duration (`Working for 4m 12s` / `Worked for 48s`).
+    public func elapsedDurationLabel(since start: Date?, state: AgentRunState?) -> String? {
+        guard let start, let state else { return nil }
+        let secs = max(1, Int(Date().timeIntervalSince(start)))
+        guard secs < 86_400 else { return nil }
+        let formatted: String
+        if secs < 60 {
+            formatted = "\(secs)s"
+        } else if secs < 3600 {
+            let m = secs / 60
+            let s = secs % 60
+            formatted = s > 0 && m < 10 ? "\(m)m \(s)s" : "\(m)m"
+        } else {
+            let h = secs / 3600
+            let m = (secs % 3600) / 60
+            formatted = m > 0 ? "\(h)h \(m)m" : "\(h)h"
+        }
+        return state == .working ? "Working for \(formatted)" : "Worked for \(formatted)"
     }
 
     // MARK: - REAL OAuth 2.1 MCP + Live Microsoft Teams & Outlook Sync

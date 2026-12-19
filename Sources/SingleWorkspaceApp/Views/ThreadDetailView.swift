@@ -11,6 +11,9 @@ struct ThreadDetailView: View {
     var embeddedInSplit: Bool = false
     @Environment(\.dream) private var p
     @FocusState private var composerFocused: Bool
+    @State private var isEditingWorktreeComment: Bool = false
+    @State private var worktreeCommentDraft: String = ""
+    @State private var copiedTerminal: Bool = false
 
     private var isAgentThread: Bool {
         thread.summary.source == .orca
@@ -32,6 +35,9 @@ struct ThreadDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         headerBlock
+                        if isAgentThread {
+                            orcaControlStrip
+                        }
                         if let linked = linkedRow {
                             linkedThreadBanner(linked)
                         }
@@ -73,6 +79,10 @@ struct ThreadDetailView: View {
         }
         .onChange(of: composerFocused) { _, focused in
             controller.composerExpanded = focused
+        }
+        .onChange(of: thread.id) { _, _ in
+            isEditingWorktreeComment = false
+            worktreeCommentDraft = ""
         }
     }
 
@@ -575,9 +585,278 @@ struct ThreadDetailView: View {
         }
     }
 
-    // MARK: - Real Orca Agent Content
+    // MARK: - Real Orca Agent Content (`Chat | Diff | Terminal` + Decision Gates + Worktree Controls)
+
+    private var orcaControlStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Row 1: Segmented `Chat | Diff | Terminal` + Orca board status pill (fits cleanly at 900px min-width!)
+            HStack(spacing: 8) {
+                HStack(spacing: 2) {
+                    ForEach(WorkspaceController.AgentDetailTab.allCases) { tab in
+                        let active = controller.activeAgentTab == tab
+                        let fileCount = (tab == .diff) ? (controller.activeWorktreeDiff?.files.count ?? 0) : 0
+                        Button {
+                            withAnimation(DreamMotion.snappy) {
+                                controller.selectAgentTab(tab)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: tab == .chat ? "bubble.left" : (tab == .diff ? "doc.text.magnifyingglass" : "terminal"))
+                                    .font(.system(size: 10))
+                                Text(tab.label)
+                                    .font(DreamFont.sans(11.5, weight: active ? .medium : .regular))
+                                if tab == .diff && fileCount > 0 {
+                                    Text("\(fileCount)")
+                                        .font(DreamFont.mono(10, weight: .medium))
+                                        .monospacedDigit()
+                                        .foregroundStyle(active ? p.accentText : p.faint)
+                                }
+                            }
+                            .foregroundStyle(active ? p.text : p.dim)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(active ? p.appRaised : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .buttonStyle(DreamPressButtonStyle(scale: 0.98))
+                    }
+                }
+                .padding(2)
+                .background(p.wash)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                Spacer(minLength: 6)
+
+                if let worktreeId = thread.summary.orcaWorkspaceId, !worktreeId.isEmpty {
+                    let currentStatus = OrcaWorkspaceStatus.from(raw: thread.summary.workspaceStatus) ?? .inProgress
+                    Menu {
+                        ForEach(OrcaWorkspaceStatus.allCases) { st in
+                            Button {
+                                Task {
+                                    await controller.updateWorktreeStatus(
+                                        threadId: thread.id,
+                                        worktreeId: worktreeId,
+                                        status: st
+                                    )
+                                }
+                            } label: {
+                                HStack {
+                                    Text(st.label)
+                                    if st == currentStatus {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(workspaceStatusColor(currentStatus))
+                                .frame(width: 6, height: 6)
+                            Text(currentStatus.label)
+                                .font(DreamFont.sans(11.5, weight: .medium))
+                                .foregroundStyle(p.text)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(p.faint)
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(p.appSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+                    .help("Update Orca worktree status")
+                }
+            }
+
+            // Row 2: Elapsed duration + linked PR/Issue + editable Orca checkpoint comment
+            HStack(spacing: 7) {
+                if let duration = controller.elapsedDurationLabel(
+                    since: thread.summary.stateStartedAt,
+                    state: thread.summary.agentState
+                ) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 9.5))
+                        Text(duration)
+                            .font(DreamFont.mono(10.5))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(thread.summary.agentState == .working ? p.accentText : p.faint)
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(thread.summary.agentState == .working ? p.accentSoft : p.wash)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+
+                if let issueLabel = thread.summary.linkedIssueLabel, !issueLabel.isEmpty {
+                    Button {
+                        if let urlStr = thread.summary.linkedIssueUrl, let url = URL(string: urlStr) {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: issueLabel.hasPrefix("PR") ? "arrow.triangle.pull" : "link")
+                                .font(.system(size: 9.5))
+                            Text(issueLabel)
+                                .font(DreamFont.mono(10.5, weight: .medium))
+                        }
+                        .foregroundStyle(p.dim)
+                        .padding(.horizontal, 7)
+                        .frame(height: 24)
+                        .background(p.wash)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(thread.summary.linkedIssueUrl == nil)
+                }
+
+                if let worktreeId = thread.summary.orcaWorkspaceId, !worktreeId.isEmpty {
+                    if isEditingWorktreeComment {
+                        HStack(spacing: 6) {
+                            TextField("Checkpoint note in Orca…", text: $worktreeCommentDraft)
+                                .textFieldStyle(.plain)
+                                .font(DreamFont.sans(11.5))
+                                .foregroundStyle(p.text)
+                                .onSubmit {
+                                    let note = worktreeCommentDraft
+                                    isEditingWorktreeComment = false
+                                    Task {
+                                        await controller.updateWorktreeComment(
+                                            threadId: thread.id,
+                                            worktreeId: worktreeId,
+                                            comment: note
+                                        )
+                                    }
+                                }
+                                .onExitCommand { isEditingWorktreeComment = false }
+                            Button("Save") {
+                                let note = worktreeCommentDraft
+                                isEditingWorktreeComment = false
+                                Task {
+                                    await controller.updateWorktreeComment(
+                                        threadId: thread.id,
+                                        worktreeId: worktreeId,
+                                        comment: note
+                                    )
+                                }
+                            }
+                            .font(DreamFont.sans(11, weight: .medium))
+                            .foregroundStyle(p.accentText)
+                            .buttonStyle(DreamPressButtonStyle())
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(p.appSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(p.accent.opacity(0.5), lineWidth: 1))
+                    } else {
+                        Button {
+                            worktreeCommentDraft = thread.summary.worktreeComment ?? ""
+                            isEditingWorktreeComment = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "text.bubble")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(thread.summary.worktreeComment != nil ? p.dim : p.faint)
+                                Text(thread.summary.worktreeComment ?? "Add checkpoint note…")
+                                    .font(DreamFont.sans(11.5))
+                                    .foregroundStyle(thread.summary.worktreeComment != nil ? p.dim : p.faint)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(p.appSurface.opacity(0.65))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(p.lineSubtle, lineWidth: 1))
+                        }
+                        .buttonStyle(DreamPressButtonStyle(scale: 0.995))
+                    }
+                }
+            }
+        }
+    }
+
+    private func workspaceStatusColor(_ status: OrcaWorkspaceStatus) -> Color {
+        switch status {
+        case .todo: p.faint
+        case .inProgress: p.accent
+        case .inReview: Color(hex: 0x3B82F6)
+        case .completed: p.success
+        }
+    }
 
     private var agentContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Pending Orca Orchestration Decision Gates (1-click Approve / Request Changes)
+            let pendingGates = controller.pendingGates(for: thread)
+            if !pendingGates.isEmpty {
+                ForEach(pendingGates) { gate in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 7) {
+                            Image(systemName: "exclamationmark.shield.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.accent)
+                            Text("Decision Gate · \(gate.title)")
+                                .font(DreamFont.sans(12.5, weight: .semibold))
+                                .foregroundStyle(p.text)
+                            Spacer()
+                        }
+                        Text(gate.prompt)
+                            .font(DreamFont.sans(12.5))
+                            .foregroundStyle(p.dim)
+                            .lineSpacing(3)
+                        HStack(spacing: 8) {
+                            Button("Approve & Continue") {
+                                Task { await controller.resolveOrcaDecisionGate(gateId: gate.id, resolution: "Approved — proceed.") }
+                            }
+                            .font(DreamFont.sans(12, weight: .medium))
+                            .foregroundStyle(p.primaryButtonFg)
+                            .padding(.horizontal, 11)
+                            .frame(height: 26)
+                            .background(p.primaryButtonBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            .buttonStyle(DreamPressButtonStyle())
+
+                            Button("Hold / Request Changes") {
+                                Task { await controller.resolveOrcaDecisionGate(gateId: gate.id, resolution: "Hold — wait for review before proceeding.") }
+                            }
+                            .font(DreamFont.sans(12))
+                            .foregroundStyle(p.dim)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(p.wash)
+                            .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            .buttonStyle(DreamPressButtonStyle())
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(p.accentSoft.opacity(0.65))
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(p.accent.opacity(0.35), lineWidth: 1))
+                }
+            }
+
+            switch controller.activeAgentTab {
+            case .chat:
+                agentChatTabView
+            case .diff:
+                agentDiffTabView
+            case .terminal:
+                agentTerminalTabView
+            }
+        }
+    }
+
+    private var agentChatTabView: some View {
         LazyVStack(alignment: .leading, spacing: 14) {
             if let tool = thread.summary.toolActivity, thread.summary.agentState == .working {
                 HStack(spacing: 9) {
@@ -684,6 +963,299 @@ struct ThreadDetailView: View {
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.line, lineWidth: 1))
             }
         }
+    }
+
+    // MARK: - Native Orca Git Diff Review (`D` shortcut)
+
+    private var agentDiffTabView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                if let snap = controller.activeWorktreeDiff {
+                    Text(snap.isClean ? "Working tree clean" : "\(snap.files.count) changed \(snap.files.count == 1 ? "file" : "files")")
+                        .font(DreamFont.sans(12.5, weight: .semibold))
+                        .foregroundStyle(p.text)
+                    if snap.totalAdditions > 0 || snap.totalDeletions > 0 {
+                        Text("+\(snap.totalAdditions)")
+                            .font(DreamFont.mono(11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(p.success)
+                        Text("-\(snap.totalDeletions)")
+                            .font(DreamFont.mono(11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(p.danger)
+                    }
+                } else {
+                    Text("Worktree diff")
+                        .font(DreamFont.sans(12.5, weight: .semibold))
+                        .foregroundStyle(p.text)
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await controller.refreshActiveWorktreeDiff(force: true) }
+                } label: {
+                    HStack(spacing: 4) {
+                        if controller.isLoadingWorktreeDiff {
+                            CopycatSpinner(size: 10)
+                        } else {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 10.5))
+                        }
+                        Text("Refresh")
+                            .font(DreamFont.sans(11.5))
+                    }
+                    .foregroundStyle(p.dim)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(p.wash)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(DreamPressButtonStyle())
+
+                if let wtId = thread.summary.orcaWorkspaceId, !wtId.isEmpty {
+                    Button {
+                        Task { await controller.openChangedDiffInOrca(worktreeId: wtId) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.square").font(.system(size: 10.5))
+                            Text("Open in Orca Diff")
+                                .font(DreamFont.sans(11.5, weight: .medium))
+                        }
+                        .foregroundStyle(p.accentText)
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(p.accentSoft)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
+                }
+            }
+
+            if controller.isLoadingWorktreeDiff && controller.activeWorktreeDiff == nil {
+                HStack(spacing: 8) {
+                    CopycatSpinner(size: 12)
+                    Text("Inspecting local git worktree diff…")
+                        .font(DreamFont.sans(12.5))
+                        .foregroundStyle(p.dim)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(p.appSurface)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else if let err = controller.activeWorktreeDiff?.errorMessage {
+                Text(err)
+                    .font(DreamFont.sans(12.5))
+                    .foregroundStyle(p.faint)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(p.appSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else if let snap = controller.activeWorktreeDiff, snap.files.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("No uncommitted changes")
+                        .font(DreamFont.sans(13, weight: .medium))
+                        .foregroundStyle(p.text)
+                    Text("This worktree has a clean working tree on \(snap.branch ?? "its current branch").")
+                        .font(DreamFont.sans(12))
+                        .foregroundStyle(p.faint)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(p.appSurface)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.lineSubtle, lineWidth: 1))
+            } else if let snap = controller.activeWorktreeDiff {
+                // File list with 1-click Comment-to-Agent action
+                VStack(spacing: 2) {
+                    ForEach(snap.files) { file in
+                        let selected = controller.selectedDiffFilePath == file.path
+                        HStack(spacing: 8) {
+                            Button {
+                                controller.selectedDiffFilePath = file.path
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(file.statusCode)
+                                        .font(DreamFont.mono(10, weight: .semibold))
+                                        .foregroundStyle(diffStatusColor(file.statusCode))
+                                        .frame(width: 18, height: 18)
+                                        .background(diffStatusColor(file.statusCode).opacity(0.14))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    Text(file.path)
+                                        .font(DreamFont.mono(11.5, weight: selected ? .semibold : .regular))
+                                        .foregroundStyle(selected ? p.text : p.dim)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    if file.additions > 0 {
+                                        Text("+\(file.additions)")
+                                            .font(DreamFont.mono(10.5))
+                                            .monospacedDigit()
+                                            .foregroundStyle(p.success)
+                                    }
+                                    if file.deletions > 0 {
+                                        Text("-\(file.deletions)")
+                                            .font(DreamFont.mono(10.5))
+                                            .monospacedDigit()
+                                            .foregroundStyle(p.danger)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                controller.commentOnChangedFile(file)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "text.bubble")
+                                        .font(.system(size: 9.5))
+                                    Text("Comment")
+                                        .font(DreamFont.sans(11, weight: .medium))
+                                }
+                                .foregroundStyle(p.dim)
+                                .padding(.horizontal, 7)
+                                .frame(height: 22)
+                                .background(p.wash)
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
+                            .buttonStyle(DreamPressButtonStyle())
+                            .help("Pre-fill agent composer with this file path")
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(selected ? p.rowSelected : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                    }
+                }
+                .padding(6)
+                .background(p.appSurface)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+
+                // Unified diff hunk viewer for selected file
+                if let activeFile = snap.files.first(where: { $0.path == controller.selectedDiffFilePath }) ?? snap.files.first {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 8) {
+                            Text(activeFile.path)
+                                .font(DreamFont.mono(11, weight: .medium))
+                                .foregroundStyle(p.dim)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button("Comment on file →") {
+                                controller.commentOnChangedFile(activeFile)
+                            }
+                            .font(DreamFont.sans(11, weight: .medium))
+                            .foregroundStyle(p.accentText)
+                            .buttonStyle(DreamPressButtonStyle())
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(p.appSurface)
+                        .overlay(alignment: .bottom) { Rectangle().fill(p.line).frame(height: 1) }
+
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            let diffLines = activeFile.diffExcerpt.components(separatedBy: "\n")
+                            ForEach(Array(diffLines.enumerated()), id: \.offset) { _, line in
+                                Text(line.isEmpty ? " " : line)
+                                    .font(DreamFont.mono(11))
+                                    .foregroundStyle(diffLineForeground(line))
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 1.5)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(diffLineBackground(line))
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .background(p.appRaised)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+                }
+            }
+        }
+    }
+
+    private func diffStatusColor(_ code: String) -> Color {
+        switch code {
+        case "A", "?": p.success
+        case "D": p.danger
+        case "R": Color(hex: 0x3B82F6)
+        default: p.accent
+        }
+    }
+
+    private func diffLineForeground(_ line: String) -> Color {
+        if line.hasPrefix("@@") { return p.accentText }
+        if line.hasPrefix("+") && !line.hasPrefix("+++") { return p.success }
+        if line.hasPrefix("-") && !line.hasPrefix("---") { return p.danger }
+        return p.dim
+    }
+
+    private func diffLineBackground(_ line: String) -> Color {
+        if line.hasPrefix("@@") { return p.accentSoft.opacity(0.45) }
+        if line.hasPrefix("+") && !line.hasPrefix("+++") { return p.success.opacity(p.isDark ? 0.14 : 0.09) }
+        if line.hasPrefix("-") && !line.hasPrefix("---") { return p.danger.opacity(p.isDark ? 0.14 : 0.09) }
+        return Color.clear
+    }
+
+    // MARK: - Full-Height Terminal Tab (`T` shortcut)
+
+    private var agentTerminalTabView: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 11))
+                        .foregroundStyle(p.dim)
+                    Text(thread.summary.agentState == .working ? "Live terminal stream" : "Terminal buffer")
+                        .font(DreamFont.sans(12, weight: .medium))
+                        .foregroundStyle(p.text)
+                    if thread.summary.agentState == .working {
+                        Circle().fill(p.accent).frame(width: 5.5, height: 5.5)
+                    }
+                }
+                Spacer()
+                Button(copiedTerminal ? "Copied" : "Copy") {
+                    if let tail = thread.rawTerminalTail {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(tail, forType: .string)
+                        copiedTerminal = true
+                        Task {
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            copiedTerminal = false
+                        }
+                    }
+                }
+                .font(DreamFont.sans(11.5))
+                .foregroundStyle(p.dim)
+                .buttonStyle(DreamPressButtonStyle())
+
+                Button("Refresh") {
+                    Task { await controller.loadTerminalOutputIfNeeded(for: thread) }
+                }
+                .font(DreamFont.sans(11.5, weight: .medium))
+                .foregroundStyle(p.accentText)
+                .buttonStyle(DreamPressButtonStyle())
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .background(p.appSurface)
+            .overlay(alignment: .bottom) { Rectangle().fill(p.line).frame(height: 1) }
+
+            let content = thread.rawTerminalTail ?? (controller.isLoadingTerminal ? "Reading live terminal…" : "No live terminal buffer available.")
+            Text(content)
+                .font(DreamFont.mono(11.5))
+                .lineSpacing(3.8)
+                .foregroundStyle(Color(hex: 0xEDEEF0))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, minHeight: 280, alignment: .topLeading)
+                .padding(14)
+                .background(Color(hex: 0x15171B))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(p.line, lineWidth: 1))
     }
 
     // MARK: - Clean, Honest Bottom Reply Composer (Per-Thread Send Lock + Focus Border Ring)

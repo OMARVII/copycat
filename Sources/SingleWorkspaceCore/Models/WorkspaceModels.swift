@@ -302,6 +302,15 @@ public struct InboxRowSummary: Identifiable, Equatable, Hashable, Sendable {
     public var hasAttachments: Bool
     public var toRecipientsSummary: String?
     public var ccRecipientsSummary: String?
+    // Rich Orca ADE telemetry (synced from `orca worktree ps --json`)
+    public var worktreePath: String?
+    public var workspaceStatus: String?
+    public var worktreeComment: String?
+    public var stateStartedAt: Date?
+    public var linkedIssueLabel: String?
+    public var linkedIssueUrl: String?
+    public var isPinned: Bool
+    public var parentPaneKey: String?
 
     public init(
         id: String,
@@ -335,7 +344,15 @@ public struct InboxRowSummary: Identifiable, Equatable, Hashable, Sendable {
         linkedThreadId: String? = nil,
         hasAttachments: Bool = false,
         toRecipientsSummary: String? = nil,
-        ccRecipientsSummary: String? = nil
+        ccRecipientsSummary: String? = nil,
+        worktreePath: String? = nil,
+        workspaceStatus: String? = nil,
+        worktreeComment: String? = nil,
+        stateStartedAt: Date? = nil,
+        linkedIssueLabel: String? = nil,
+        linkedIssueUrl: String? = nil,
+        isPinned: Bool = false,
+        parentPaneKey: String? = nil
     ) {
         self.id = id
         self.source = source
@@ -369,6 +386,159 @@ public struct InboxRowSummary: Identifiable, Equatable, Hashable, Sendable {
         self.hasAttachments = hasAttachments
         self.toRecipientsSummary = toRecipientsSummary
         self.ccRecipientsSummary = ccRecipientsSummary
+        self.worktreePath = worktreePath
+        self.workspaceStatus = workspaceStatus
+        self.worktreeComment = worktreeComment
+        self.stateStartedAt = stateStartedAt
+        self.linkedIssueLabel = linkedIssueLabel
+        self.linkedIssueUrl = linkedIssueUrl
+        self.isPinned = isPinned
+        self.parentPaneKey = parentPaneKey
+    }
+}
+
+/// Orca board status ids (`orca worktree set --workspace-status <id>`).
+public enum OrcaWorkspaceStatus: String, CaseIterable, Identifiable, Sendable {
+    case todo = "todo"
+    case inProgress = "in-progress"
+    case inReview = "in-review"
+    case completed = "completed"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .todo: "Todo"
+        case .inProgress: "In progress"
+        case .inReview: "In review"
+        case .completed: "Completed"
+        }
+    }
+
+    public static func from(raw: String?) -> OrcaWorkspaceStatus? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return nil
+        }
+        switch raw {
+        case "todo", "planned", "backlog": return .todo
+        case "in-progress", "in_progress", "active": return .inProgress
+        case "in-review", "in_review", "review": return .inReview
+        case "completed", "done", "closed": return .completed
+        default: return nil
+        }
+    }
+}
+
+/// Supported coding agent CLIs for spawning fresh Orca worktree sessions (`orca worktree create --agent <id>`).
+public enum OrcaSpawnAgentChoice: String, CaseIterable, Identifiable, Sendable {
+    case claude
+    case codex
+    case gemini
+    case grok
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .claude: "Claude Code"
+        case .codex: "Codex"
+        case .gemini: "Gemini CLI"
+        case .grok: "Grok"
+        }
+    }
+}
+
+/// Single changed file in an Orca agent's git worktree (bounded preview — zero unbounded RAM).
+public struct OrcaChangedFile: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { path }
+    public let path: String
+    public let statusCode: String   // "M", "A", "D", "R", "?"
+    public let additions: Int
+    public let deletions: Int
+    public let diffExcerpt: String
+
+    public init(path: String, statusCode: String, additions: Int, deletions: Int, diffExcerpt: String) {
+        self.path = path
+        self.statusCode = statusCode
+        self.additions = additions
+        self.deletions = deletions
+        self.diffExcerpt = diffExcerpt
+    }
+
+    public var fileName: String {
+        (path as NSString).lastPathComponent
+    }
+}
+
+/// On-demand git diff snapshot for an Orca worktree (loaded lazily only when the user views Diff).
+public struct OrcaWorktreeDiffSnapshot: Equatable, Sendable {
+    public let worktreePath: String
+    public let branch: String?
+    public let files: [OrcaChangedFile]
+    public let totalAdditions: Int
+    public let totalDeletions: Int
+    public let truncatedFilesCount: Int
+    public let loadedAt: Date
+    public let errorMessage: String?
+
+    public init(
+        worktreePath: String,
+        branch: String?,
+        files: [OrcaChangedFile],
+        totalAdditions: Int,
+        totalDeletions: Int,
+        truncatedFilesCount: Int = 0,
+        loadedAt: Date = Date(),
+        errorMessage: String? = nil
+    ) {
+        self.worktreePath = worktreePath
+        self.branch = branch
+        self.files = files
+        self.totalAdditions = totalAdditions
+        self.totalDeletions = totalDeletions
+        self.truncatedFilesCount = truncatedFilesCount
+        self.loadedAt = loadedAt
+        self.errorMessage = errorMessage
+    }
+
+    public var isClean: Bool { files.isEmpty && errorMessage == nil }
+}
+
+/// Pending orchestration decision gate from `orca orchestration gate-list --json`.
+public struct OrcaDecisionGate: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let prompt: String
+    public let taskId: String?
+    public let worktreeId: String?
+    public let status: String
+
+    public init(id: String, title: String, prompt: String, taskId: String? = nil, worktreeId: String? = nil, status: String = "pending") {
+        self.id = id
+        self.title = title
+        self.prompt = prompt
+        self.taskId = taskId
+        self.worktreeId = worktreeId
+        self.status = status
+    }
+}
+
+/// Scheduled Orca automation summary from `orca automations list --json`.
+public struct OrcaAutomationSummary: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let schedule: String
+    public let provider: String
+    public let enabled: Bool
+    public let lastRunStatus: String?
+
+    public init(id: String, name: String, schedule: String, provider: String, enabled: Bool, lastRunStatus: String? = nil) {
+        self.id = id
+        self.name = name
+        self.schedule = schedule
+        self.provider = provider
+        self.enabled = enabled
+        self.lastRunStatus = lastRunStatus
     }
 }
 

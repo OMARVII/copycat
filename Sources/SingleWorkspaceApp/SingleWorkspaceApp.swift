@@ -138,6 +138,11 @@ struct SingleWorkspaceApp: App {
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
 
+                Button("New Orca Worktree Agent…") {
+                    controller.openNewAgentModal()
+                }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+
                 Button("Switch Agent View (By Project / Unified Flow)") {
                     controller.showOnboarding = false
                     controller.destination = .agents

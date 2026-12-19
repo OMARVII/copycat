@@ -127,7 +127,17 @@ struct AgentHandoffOverlay: View {
     let sourceThread: ThreadDetail
     @Environment(\.dream) private var p
 
+    enum HandoffTargetMode: String, CaseIterable, Identifiable {
+        case existing = "Existing session"
+        case newWorktree = "+ New worktree"
+        var id: String { rawValue }
+    }
+
+    @State private var targetMode: HandoffTargetMode = .existing
     @State private var selectedAgentId: String = ""
+    @State private var selectedRepoId: String = ""
+    @State private var newWorktreeName: String = ""
+    @State private var spawnAgentChoice: OrcaSpawnAgentChoice = .claude
     @State private var instructionText: String = ""
     @FocusState private var promptFocused: Bool
 
@@ -188,15 +198,97 @@ struct AgentHandoffOverlay: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.lineSubtle, lineWidth: 1))
 
-                    // Target Orca agent picker
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("TARGET AGENT SESSION")
-                            .font(DreamFont.mono(9.5, weight: .medium))
-                            .tracking(0.8)
-                            .foregroundStyle(p.faint)
+                    // Target mode switcher (`Existing session` vs `+ New worktree`)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(targetMode == .existing ? "TARGET AGENT SESSION" : "NEW ISOLATED ORCA WORKTREE")
+                                .font(DreamFont.mono(9.5, weight: .medium))
+                                .tracking(0.8)
+                                .foregroundStyle(p.faint)
+                            Spacer()
+                            if !controller.orcaProjects.isEmpty {
+                                HStack(spacing: 2) {
+                                    ForEach(HandoffTargetMode.allCases) { mode in
+                                        let active = targetMode == mode
+                                        Button {
+                                            targetMode = mode
+                                        } label: {
+                                            Text(mode.rawValue)
+                                                .font(DreamFont.sans(11, weight: active ? .medium : .regular))
+                                                .foregroundStyle(active ? p.text : p.dim)
+                                                .padding(.horizontal, 8)
+                                                .frame(height: 21)
+                                                .background(active ? p.appRaised : Color.clear)
+                                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        }
+                                        .buttonStyle(DreamPressButtonStyle(scale: 0.98))
+                                    }
+                                }
+                                .padding(2)
+                                .background(p.wash)
+                                .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            }
+                        }
 
-                        if availableAgents.isEmpty {
-                            Text("No live Orca agent terminals detected. Open Orca on your Mac and press ⌘⇧R.")
+                        if targetMode == .newWorktree {
+                            VStack(spacing: 8) {
+                                HStack(spacing: 10) {
+                                    Text("Project")
+                                        .font(DreamFont.sans(12, weight: .medium))
+                                        .foregroundStyle(p.faint)
+                                        .frame(width: 56, alignment: .leading)
+                                    Picker("", selection: $selectedRepoId) {
+                                        ForEach(controller.orcaProjects) { repo in
+                                            Text(repo.name).tag(repo.id)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                HStack(spacing: 10) {
+                                    Text("Worktree")
+                                        .font(DreamFont.sans(12, weight: .medium))
+                                        .foregroundStyle(p.faint)
+                                        .frame(width: 56, alignment: .leading)
+                                    TextField("e.g. fix-oauth-refresh", text: $newWorktreeName)
+                                        .textFieldStyle(.plain)
+                                        .font(DreamFont.mono(12))
+                                        .foregroundStyle(p.text)
+                                        .padding(.horizontal, 8)
+                                        .frame(height: 26)
+                                        .background(p.appSurface)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+                                }
+                                HStack(spacing: 10) {
+                                    Text("Agent")
+                                        .font(DreamFont.sans(12, weight: .medium))
+                                        .foregroundStyle(p.faint)
+                                        .frame(width: 56, alignment: .leading)
+                                    HStack(spacing: 4) {
+                                        ForEach(OrcaSpawnAgentChoice.allCases) { choice in
+                                            let active = spawnAgentChoice == choice
+                                            Button(choice.label) {
+                                                spawnAgentChoice = choice
+                                            }
+                                            .font(DreamFont.sans(11.5, weight: active ? .medium : .regular))
+                                            .foregroundStyle(active ? p.accentText : p.dim)
+                                            .padding(.horizontal, 8)
+                                            .frame(height: 24)
+                                            .background(active ? p.accentSoft : p.wash)
+                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                            .buttonStyle(DreamPressButtonStyle())
+                                        }
+                                    }
+                                    Spacer()
+                                }
+                            }
+                            .padding(10)
+                            .background(p.appSurface.opacity(0.6))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.lineSubtle, lineWidth: 1))
+                        } else if availableAgents.isEmpty {
+                            Text("No live Orca agent terminals detected. Switch to \"+ New worktree\" or open Orca and press ⌘⇧R.")
                                 .font(DreamFont.sans(12.5))
                                 .foregroundStyle(p.dim)
                                 .padding(10)
@@ -287,22 +379,46 @@ struct AgentHandoffOverlay: View {
 
                         Spacer()
 
-                        let canSend = !selectedAgentId.isEmpty && !instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        let hasPrompt = !instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        let canSend: Bool = {
+                            guard hasPrompt else { return false }
+                            if targetMode == .newWorktree {
+                                return !selectedRepoId.isEmpty && !newWorktreeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            }
+                            return !selectedAgentId.isEmpty
+                        }()
                         Button {
-                            let agentId = selectedAgentId
                             let prompt = instructionText
-                            Task {
-                                await controller.dispatchHandoffToAgent(
-                                    humanThread: sourceThread,
-                                    agentThreadId: agentId,
-                                    prompt: prompt
-                                )
+                            if targetMode == .newWorktree {
+                                let repoId = selectedRepoId
+                                let slug = newWorktreeName
+                                let choice = spawnAgentChoice
+                                let note = "From \(sourceThread.summary.source.displayName): \(sourceThread.summary.senderName)"
+                                Task {
+                                    await controller.spawnNewOrcaAgent(
+                                        repoId: repoId,
+                                        name: slug,
+                                        agent: choice,
+                                        prompt: prompt,
+                                        comment: note,
+                                        linkedHumanThreadId: sourceThread.id
+                                    )
+                                }
+                            } else {
+                                let agentId = selectedAgentId
+                                Task {
+                                    await controller.dispatchHandoffToAgent(
+                                        humanThread: sourceThread,
+                                        agentThreadId: agentId,
+                                        prompt: prompt
+                                    )
+                                }
                             }
                         } label: {
                             HStack(spacing: 6) {
-                                Image(systemName: "paperplane.fill")
+                                Image(systemName: targetMode == .newWorktree ? "plus.square.on.square" : "paperplane.fill")
                                     .font(.system(size: 10.5))
-                                Text("Send to Agent ⌘↵")
+                                Text(targetMode == .newWorktree ? "Launch Worktree ⌘↵" : "Send to Agent ⌘↵")
                                     .font(DreamFont.sans(12.5, weight: .medium))
                             }
                             .foregroundStyle(canSend ? p.primaryButtonFg : p.faint)
@@ -329,6 +445,15 @@ struct AgentHandoffOverlay: View {
             selectedAgentId = sourceThread.summary.linkedThreadId
                 ?? availableAgents.first?.id
                 ?? ""
+            selectedRepoId = controller.orcaProjects.first?.id ?? ""
+            let rawSlug = sourceThread.summary.title
+                .lowercased()
+                .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            newWorktreeName = String(rawSlug.prefix(28))
+            if availableAgents.isEmpty && !controller.orcaProjects.isEmpty {
+                targetMode = .newWorktree
+            }
             let latestExcerpt = sourceThread.messages.suffix(2)
                 .map { "\($0.authorName): \($0.body)" }
                 .joined(separator: "\n")
@@ -635,6 +760,207 @@ struct QuickComposeOverlay: View {
             Task {
                 await controller.sendComposedTeamsMessage(threadId: targetId, text: trimmedBody)
             }
+        }
+    }
+}
+
+// MARK: - 4. Spawn New Isolated Orca Worktree Agent (`⌘⇧T` or `+ New` in Agents)
+
+struct NewOrcaAgentOverlay: View {
+    @Bindable var controller: WorkspaceController
+    @Environment(\.dream) private var p
+
+    @State private var selectedRepoId: String = ""
+    @State private var worktreeName: String = ""
+    @State private var agentChoice: OrcaSpawnAgentChoice = .claude
+    @State private var promptText: String = ""
+    @FocusState private var nameFocused: Bool
+    @FocusState private var promptFocused: Bool
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(p.isDark ? 0.48 : 0.16)
+                .ignoresSafeArea()
+                .onTapGesture { controller.closeNewAgentModal() }
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(p.accent)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("New Orca Worktree Agent")
+                            .font(DreamFont.sans(14.5, weight: .semibold))
+                            .foregroundStyle(p.text)
+                        Text("Creates an isolated git worktree and starts your agent in its first terminal.")
+                            .font(DreamFont.sans(11.5))
+                            .foregroundStyle(p.faint)
+                    }
+                    Spacer()
+                    Button { controller.closeNewAgentModal() } label: {
+                        KeycapBadge(key: "ESC")
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 13)
+                .overlay(alignment: .bottom) { Rectangle().fill(p.line).frame(height: 1) }
+
+                VStack(alignment: .leading, spacing: 12) {
+                    if controller.orcaProjects.isEmpty {
+                        Text("No Orca repositories detected. Open Orca on your Mac and register a project first.")
+                            .font(DreamFont.sans(12.5))
+                            .foregroundStyle(p.dim)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(p.appSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else {
+                        HStack(spacing: 10) {
+                            Text("Project")
+                                .font(DreamFont.sans(12, weight: .medium))
+                                .foregroundStyle(p.faint)
+                                .frame(width: 64, alignment: .leading)
+                            Picker("", selection: $selectedRepoId) {
+                                ForEach(controller.orcaProjects) { repo in
+                                    Text(repo.name).tag(repo.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.vertical, 4)
+                        .overlay(alignment: .bottom) { Rectangle().fill(p.lineSubtle).frame(height: 1) }
+
+                        HStack(spacing: 10) {
+                            Text("Worktree")
+                                .font(DreamFont.sans(12, weight: .medium))
+                                .foregroundStyle(p.faint)
+                                .frame(width: 64, alignment: .leading)
+                            TextField("e.g. fix-edge-caching", text: $worktreeName)
+                                .textFieldStyle(.plain)
+                                .font(DreamFont.mono(12.5))
+                                .foregroundStyle(p.text)
+                                .focused($nameFocused)
+                        }
+                        .padding(.vertical, 5)
+                        .overlay(alignment: .bottom) { Rectangle().fill(p.lineSubtle).frame(height: 1) }
+
+                        HStack(spacing: 10) {
+                            Text("Agent")
+                                .font(DreamFont.sans(12, weight: .medium))
+                                .foregroundStyle(p.faint)
+                                .frame(width: 64, alignment: .leading)
+                            HStack(spacing: 5) {
+                                ForEach(OrcaSpawnAgentChoice.allCases) { choice in
+                                    let active = agentChoice == choice
+                                    Button(choice.label) {
+                                        agentChoice = choice
+                                    }
+                                    .font(DreamFont.sans(12, weight: active ? .medium : .regular))
+                                    .foregroundStyle(active ? p.accentText : p.dim)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 25)
+                                    .background(active ? p.accentSoft : p.wash)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .buttonStyle(DreamPressButtonStyle())
+                                }
+                            }
+                            Spacer()
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("INITIAL PROMPT")
+                                .font(DreamFont.mono(9.5, weight: .medium))
+                                .tracking(0.8)
+                                .foregroundStyle(p.faint)
+
+                            ZStack(alignment: .topLeading) {
+                                TextEditor(text: $promptText)
+                                    .font(DreamFont.sans(13))
+                                    .foregroundStyle(p.text)
+                                    .scrollContentBackground(.hidden)
+                                    .focused($promptFocused)
+                                    .frame(height: 120)
+                                    .padding(8)
+
+                                if promptText.isEmpty {
+                                    Text("Describe the task, bug, or PR to work on…")
+                                        .font(DreamFont.sans(13))
+                                        .foregroundStyle(p.faint)
+                                        .padding(.horizontal, 13)
+                                        .padding(.vertical, 10)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .background(p.appSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(promptFocused ? p.accent.opacity(0.55) : p.line, lineWidth: 1)
+                            )
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button("Cancel") {
+                            controller.closeNewAgentModal()
+                        }
+                        .font(DreamFont.sans(12.5))
+                        .foregroundStyle(p.dim)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(p.wash)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .buttonStyle(DreamPressButtonStyle())
+
+                        Spacer()
+
+                        let canLaunch = !selectedRepoId.isEmpty && !worktreeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Button {
+                            let repoId = selectedRepoId
+                            let slug = worktreeName
+                            let choice = agentChoice
+                            let brief = promptText
+                            Task {
+                                await controller.spawnNewOrcaAgent(
+                                    repoId: repoId,
+                                    name: slug,
+                                    agent: choice,
+                                    prompt: brief
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 9.5))
+                                Text("Launch Agent ⌘↵")
+                                    .font(DreamFont.sans(12.5, weight: .medium))
+                            }
+                            .foregroundStyle(canLaunch ? p.primaryButtonFg : p.faint)
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background(canLaunch ? p.primaryButtonBg : p.wash)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(DreamPressButtonStyle())
+                        .disabled(!canLaunch)
+                        .keyboardShortcut(.return, modifiers: .command)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(18)
+            }
+            .frame(width: 520)
+            .background(p.appRaised)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.line, lineWidth: 0.75))
+            .shadow(color: p.paletteShadow.opacity(0.6), radius: 26, x: 0, y: 14)
+            .padding(.top, 56)
+        }
+        .onAppear {
+            selectedRepoId = controller.orcaProjects.first?.id ?? ""
+            nameFocused = true
         }
     }
 }

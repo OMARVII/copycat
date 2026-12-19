@@ -120,6 +120,14 @@ public actor LocalDatabase {
             has_attachments INTEGER NOT NULL DEFAULT 0,
             to_recipients TEXT,
             cc_recipients TEXT,
+            worktree_path TEXT,
+            workspace_status TEXT,
+            worktree_comment TEXT,
+            state_started_at REAL,
+            linked_issue_label TEXT,
+            linked_issue_url TEXT,
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            parent_pane_key TEXT,
             updated_at REAL NOT NULL
         );
 
@@ -246,7 +254,15 @@ public actor LocalDatabase {
             ("linked_thread_id", "TEXT"),
             ("has_attachments", "INTEGER NOT NULL DEFAULT 0"),
             ("to_recipients", "TEXT"),
-            ("cc_recipients", "TEXT")
+            ("cc_recipients", "TEXT"),
+            ("worktree_path", "TEXT"),
+            ("workspace_status", "TEXT"),
+            ("worktree_comment", "TEXT"),
+            ("state_started_at", "REAL"),
+            ("linked_issue_label", "TEXT"),
+            ("linked_issue_url", "TEXT"),
+            ("is_pinned", "INTEGER NOT NULL DEFAULT 0"),
+            ("parent_pane_key", "TEXT")
         ]
         for (col, def) in addedColumns where !existingColumns.contains(col) {
             try execRaw(db: db, sql: "ALTER TABLE threads ADD COLUMN \(col) \(def);")
@@ -400,8 +416,10 @@ public actor LocalDatabase {
             status_callout, agent_ask_title, agent_ask_body, draft_recipient_label, drafted_reply,
             options_prompt, raw_terminal_tail, orca_workspace_id, orca_terminal_id, branch_name,
             external_id, recipient_type, recipient_target, web_url, tool_activity, folder_id, is_starred,
-            snooze_until, linked_thread_id, has_attachments, to_recipients, cc_recipients, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            snooze_until, linked_thread_id, has_attachments, to_recipients, cc_recipients,
+            worktree_path, workspace_status, worktree_comment, state_started_at,
+            linked_issue_label, linked_issue_url, is_pinned, parent_pane_key, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET
             source = excluded.source,
             scope = excluded.scope,
@@ -441,6 +459,14 @@ public actor LocalDatabase {
             has_attachments = excluded.has_attachments,
             to_recipients = excluded.to_recipients,
             cc_recipients = excluded.cc_recipients,
+            worktree_path = excluded.worktree_path,
+            workspace_status = excluded.workspace_status,
+            worktree_comment = excluded.worktree_comment,
+            state_started_at = excluded.state_started_at,
+            linked_issue_label = excluded.linked_issue_label,
+            linked_issue_url = excluded.linked_issue_url,
+            is_pinned = excluded.is_pinned,
+            parent_pane_key = excluded.parent_pane_key,
             updated_at = excluded.updated_at;
         """
         var stmt: OpaquePointer?
@@ -491,7 +517,19 @@ public actor LocalDatabase {
         sqlite3_bind_int(stmt, 37, s.hasAttachments ? 1 : 0)
         bindOptionalText(stmt, 38, s.toRecipientsSummary)
         bindOptionalText(stmt, 39, s.ccRecipientsSummary)
-        sqlite3_bind_double(stmt, 40, s.updatedAt.timeIntervalSince1970)
+        bindOptionalText(stmt, 40, s.worktreePath)
+        bindOptionalText(stmt, 41, s.workspaceStatus)
+        bindOptionalText(stmt, 42, s.worktreeComment)
+        if let started = s.stateStartedAt {
+            sqlite3_bind_double(stmt, 43, started.timeIntervalSince1970)
+        } else {
+            sqlite3_bind_null(stmt, 43)
+        }
+        bindOptionalText(stmt, 44, s.linkedIssueLabel)
+        bindOptionalText(stmt, 45, s.linkedIssueUrl)
+        sqlite3_bind_int(stmt, 46, s.isPinned ? 1 : 0)
+        bindOptionalText(stmt, 47, s.parentPaneKey)
+        sqlite3_bind_double(stmt, 48, s.updatedAt.timeIntervalSince1970)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.executeFailed(String(cString: sqlite3_errmsg(db)))
         }
@@ -527,7 +565,8 @@ public actor LocalDatabase {
     project_name, title, preview, why_badge, hidden_reason, agent_harness, agent_state, updated_at,
     orca_workspace_id, orca_terminal_id, branch_name, external_id, recipient_type, recipient_target,
     web_url, tool_activity, folder_id, is_starred, snooze_until, linked_thread_id, has_attachments,
-    to_recipients, cc_recipients
+    to_recipients, cc_recipients, worktree_path, workspace_status, worktree_comment, state_started_at,
+    linked_issue_label, linked_issue_url, is_pinned, parent_pane_key
     """
 
     public func fetchSummaries(
@@ -587,14 +626,14 @@ public actor LocalDatabase {
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
 
         let summary = readSummary(stmt: stmt)
-        let whereLabel = colText(stmt, 32) ?? summary.source.displayName
-        let statusCallout = colText(stmt, 33)
-        let agentAskTitle = colText(stmt, 34)
-        let agentAskBody = colText(stmt, 35)
-        let draftRecipient = colText(stmt, 36)
-        let draftedReply = colText(stmt, 37)
-        let optionsPrompt = colText(stmt, 38)
-        let rawTail = colText(stmt, 39)
+        let whereLabel = colText(stmt, 40) ?? summary.source.displayName
+        let statusCallout = colText(stmt, 41)
+        let agentAskTitle = colText(stmt, 42)
+        let agentAskBody = colText(stmt, 43)
+        let draftRecipient = colText(stmt, 44)
+        let draftedReply = colText(stmt, 45)
+        let optionsPrompt = colText(stmt, 46)
+        let rawTail = colText(stmt, 47)
 
         let messages = try fetchMessages(db: db, threadId: id)
         let steps = try fetchSteps(db: db, threadId: id)
@@ -743,6 +782,23 @@ public actor LocalDatabase {
         guard sqlite3_prepare_v2(db, "UPDATE threads SET raw_terminal_tail = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
         bindText(stmt, 1, tail)
         bindText(stmt, 2, threadId)
+        _ = sqlite3_step(stmt)
+    }
+
+    public func updateOrcaWorktreeMetadata(worktreeId: String, workspaceStatus: String?, comment: String?) throws {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let sql = """
+        UPDATE threads
+        SET workspace_status = COALESCE(?, workspace_status),
+            worktree_comment = COALESCE(?, worktree_comment)
+        WHERE orca_workspace_id = ?;
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        bindOptionalText(stmt, 1, workspaceStatus)
+        bindOptionalText(stmt, 2, comment)
+        bindText(stmt, 3, worktreeId)
         _ = sqlite3_step(stmt)
     }
 
@@ -1474,7 +1530,15 @@ public actor LocalDatabase {
             linkedThreadId: colText(stmt, 28),
             hasAttachments: sqlite3_column_int(stmt, 29) == 1,
             toRecipientsSummary: colText(stmt, 30),
-            ccRecipientsSummary: colText(stmt, 31)
+            ccRecipientsSummary: colText(stmt, 31),
+            worktreePath: colText(stmt, 32),
+            workspaceStatus: colText(stmt, 33),
+            worktreeComment: colText(stmt, 34),
+            stateStartedAt: sqlite3_column_type(stmt, 35) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 35)),
+            linkedIssueLabel: colText(stmt, 36),
+            linkedIssueUrl: colText(stmt, 37),
+            isPinned: sqlite3_column_int(stmt, 38) == 1,
+            parentPaneKey: colText(stmt, 39)
         )
     }
 

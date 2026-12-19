@@ -40,11 +40,12 @@ struct OrcaAgentsView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Text("Agents")
                 .font(DreamFont.sans(16, weight: .medium))
                 .tracking(-0.2)
                 .foregroundStyle(p.text)
+                .fixedSize(horizontal: true, vertical: false)
 
             // Calm filter tabs (`Active` default so dozens of historical tabs never overwhelm)
             HStack(spacing: 2) {
@@ -56,17 +57,39 @@ struct OrcaAgentsView: View {
                         Text(filter.label)
                             .font(DreamFont.sans(12, weight: active ? .medium : .regular))
                             .foregroundStyle(active ? p.text : p.faint)
-                            .padding(.horizontal, 9)
+                            .padding(.horizontal, 8)
                             .frame(height: 24)
                             .background(active ? p.washStrong : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
-            .padding(.leading, 8)
+            .padding(.leading, 2)
 
             Spacer()
+
+            // Launch new isolated Orca worktree agent directly from Copycat (`⌘⇧T`)
+            if controller.orcaRuntimeConnected && !controller.orcaProjects.isEmpty {
+                Button {
+                    controller.openNewAgentModal()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("New")
+                            .font(DreamFont.sans(12, weight: .medium))
+                    }
+                    .foregroundStyle(p.accentText)
+                    .padding(.horizontal, 9)
+                    .frame(height: 26)
+                    .background(p.accentSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                }
+                .buttonStyle(DreamPressButtonStyle())
+                .help("Spawn new Orca worktree agent (⌘⇧T)")
+            }
 
             // Quiet Dual-View Switcher (By Project vs Unified Flow)
             HStack(spacing: 2) {
@@ -176,6 +199,10 @@ struct OrcaAgentsView: View {
                         ForEach(groups) { group in
                             projectSection(group)
                         }
+
+                        if !controller.orcaAutomations.isEmpty {
+                            automationsSection
+                        }
                     }
                 }
                 .padding(.vertical, 8)
@@ -242,22 +269,39 @@ struct OrcaAgentsView: View {
             if !collapsed {
                 ForEach(group.sessions) { session in
                     let selected = controller.selectedOrcaSessionId == session.id
+                    let isSubagent = session.parentPaneKey != nil
                     Button {
                         controller.selectedOrcaSessionId = session.id
                     } label: {
                         HStack(alignment: .center, spacing: 8) {
+                            if isSubagent {
+                                Image(systemName: "arrow.turn.down.right")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(p.faint)
+                            }
                             StatusGlyph(state: session.agentState ?? .done, size: 8.5)
                             VStack(alignment: .leading, spacing: 1.5) {
-                                Text(session.title)
-                                    .font(DreamFont.sans(12.5, weight: selected ? .medium : .regular))
-                                    .foregroundStyle(selected ? p.text : p.dim)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+                                HStack(spacing: 4) {
+                                    if session.isPinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.system(size: 8.5))
+                                            .foregroundStyle(p.accent)
+                                    }
+                                    Text(session.title)
+                                        .font(DreamFont.sans(12.5, weight: selected ? .medium : .regular))
+                                        .foregroundStyle(selected ? p.text : p.dim)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
                                 HStack(spacing: 5) {
                                     Text(session.senderName)
                                         .font(DreamFont.sans(11))
                                         .foregroundStyle(p.faint)
-                                    if let branch = session.branchName, branch != "main" {
+                                    if let st = OrcaWorkspaceStatus.from(raw: session.workspaceStatus), st == .inReview {
+                                        Text("· In review")
+                                            .font(DreamFont.sans(10.5, weight: .medium))
+                                            .foregroundStyle(Color(hex: 0x3B82F6))
+                                    } else if let branch = session.branchName, branch != "main" {
                                         Text("· \(branch)")
                                             .font(DreamFont.sans(11))
                                             .foregroundStyle(p.faint)
@@ -272,15 +316,68 @@ struct OrcaAgentsView: View {
                                 .monospacedDigit()
                                 .foregroundStyle(p.faint)
                         }
-                        .padding(.leading, 18)
+                        .padding(.leading, isSubagent ? 28 : 18)
                         .padding(.trailing, 8)
                         .padding(.vertical, 6)
                         .background(selected ? p.sidebarActive : Color.clear)
                         .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(DreamPressButtonStyle(scale: 0.99))
                 }
+            }
+        }
+    }
+
+    private var automationsSection: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Divider().overlay(p.lineSubtle).padding(.vertical, 6).padding(.horizontal, 6)
+            HStack(spacing: 5) {
+                Image(systemName: "bolt.circle")
+                    .font(.system(size: 10))
+                    .foregroundStyle(p.faint)
+                Text("AUTOMATIONS")
+                    .font(DreamFont.mono(9.5, weight: .medium))
+                    .tracking(0.7)
+                    .foregroundStyle(p.faint)
+                Spacer()
+                Text("\(controller.orcaAutomations.count)")
+                    .font(DreamFont.sans(10.5))
+                    .monospacedDigit()
+                    .foregroundStyle(p.faint)
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 2)
+
+            ForEach(controller.orcaAutomations.prefix(6)) { auto in
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(auto.enabled ? p.success : p.faint.opacity(0.5))
+                        .frame(width: 5.5, height: 5.5)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(auto.name)
+                            .font(DreamFont.sans(12, weight: .medium))
+                            .foregroundStyle(p.dim)
+                            .lineLimit(1)
+                        Text("\(auto.schedule) · \(auto.provider)")
+                            .font(DreamFont.sans(10.5))
+                            .foregroundStyle(p.faint)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Run") {
+                        Task { await controller.runOrcaAutomation(auto) }
+                    }
+                    .font(DreamFont.sans(10.5, weight: .medium))
+                    .foregroundStyle(p.dim)
+                    .padding(.horizontal, 7)
+                    .frame(height: 20)
+                    .background(p.wash)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .buttonStyle(DreamPressButtonStyle())
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
             }
         }
     }

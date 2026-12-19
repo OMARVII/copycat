@@ -22,6 +22,14 @@ public struct DiscoveredOrcaSession: Identifiable, Equatable, Sendable {
     public let toolInput: String?
     public let preview: String
     public let lastActivityAt: Date
+    public let workspaceStatus: String?
+    public let worktreeComment: String?
+    public let stateStartedAt: Date?
+    public let linkedIssueLabel: String?
+    public let linkedIssueUrl: String?
+    public let isPinned: Bool
+    public let parentPaneKey: String?
+    public let isInterrupted: Bool
 
     public init(
         id: String,
@@ -44,7 +52,15 @@ public struct DiscoveredOrcaSession: Identifiable, Equatable, Sendable {
         toolName: String?,
         toolInput: String?,
         preview: String,
-        lastActivityAt: Date
+        lastActivityAt: Date,
+        workspaceStatus: String? = nil,
+        worktreeComment: String? = nil,
+        stateStartedAt: Date? = nil,
+        linkedIssueLabel: String? = nil,
+        linkedIssueUrl: String? = nil,
+        isPinned: Bool = false,
+        parentPaneKey: String? = nil,
+        isInterrupted: Bool = false
     ) {
         self.id = id
         self.projectId = projectId
@@ -67,6 +83,14 @@ public struct DiscoveredOrcaSession: Identifiable, Equatable, Sendable {
         self.toolInput = toolInput
         self.preview = preview
         self.lastActivityAt = lastActivityAt
+        self.workspaceStatus = workspaceStatus
+        self.worktreeComment = worktreeComment
+        self.stateStartedAt = stateStartedAt
+        self.linkedIssueLabel = linkedIssueLabel
+        self.linkedIssueUrl = linkedIssueUrl
+        self.isPinned = isPinned
+        self.parentPaneKey = parentPaneKey
+        self.isInterrupted = isInterrupted
     }
 }
 
@@ -75,6 +99,8 @@ public struct OrcaDiscoverySnapshot: Equatable, Sendable {
     public let runtimeRunning: Bool
     public let projects: [OrcaProjectGroup]
     public let sessions: [DiscoveredOrcaSession]
+    public let gates: [OrcaDecisionGate]
+    public let automations: [OrcaAutomationSummary]
     public let errorMessage: String?
 
     public init(
@@ -82,12 +108,16 @@ public struct OrcaDiscoverySnapshot: Equatable, Sendable {
         runtimeRunning: Bool,
         projects: [OrcaProjectGroup],
         sessions: [DiscoveredOrcaSession],
+        gates: [OrcaDecisionGate] = [],
+        automations: [OrcaAutomationSummary] = [],
         errorMessage: String? = nil
     ) {
         self.cliAvailable = cliAvailable
         self.runtimeRunning = runtimeRunning
         self.projects = projects
         self.sessions = sessions
+        self.gates = gates
+        self.automations = automations
         self.errorMessage = errorMessage
     }
 }
@@ -137,8 +167,10 @@ public actor OrcaBridge {
         async let reposRes = runProcess(executable: cli, arguments: ["repo", "list", "--json"])
         async let psRes = runProcess(executable: cli, arguments: ["worktree", "ps", "--json"])
         async let termRes = runProcess(executable: cli, arguments: ["terminal", "list", "--json"])
+        async let gatesRes = runProcess(executable: cli, arguments: ["orchestration", "gate-list", "--json"])
+        async let autoRes = runProcess(executable: cli, arguments: ["automations", "list", "--json"])
 
-        let (reposOut, psOut, termOut) = await (reposRes, psRes, termRes)
+        let (reposOut, psOut, termOut, gatesOut, autoOut) = await (reposRes, psRes, termRes, gatesRes, autoRes)
 
         guard let psJSON = Self.extractJSONObject(from: psOut.stdout),
               (psJSON["ok"] as? Bool) == true,
@@ -159,12 +191,16 @@ public actor OrcaBridge {
             worktrees: psResult["worktrees"] as? [[String: Any]] ?? [],
             terminalIndex: terminalMeta
         )
+        let gates = Self.parseDecisionGates(from: gatesOut.stdout)
+        let automations = Self.parseAutomations(from: autoOut.stdout)
 
         return OrcaDiscoverySnapshot(
             cliAvailable: true,
             runtimeRunning: true,
             projects: projects,
             sessions: sessions,
+            gates: gates,
+            automations: automations,
             errorMessage: nil
         )
     }
@@ -247,6 +283,363 @@ public actor OrcaBridge {
         guard FileManager.default.fileExists(atPath: appURL.path) else { return false }
         let res = await runProcess(executable: "/usr/bin/open", arguments: ["-a", "Orca"])
         return res.exitCode == 0
+    }
+
+    /// Updates an Orca worktree's board status (`todo`/`in-progress`/`in-review`/`completed`) and/or checkpoint comment.
+    public func setWorktreeMetadata(
+        worktreeId: String,
+        workspaceStatus: String? = nil,
+        comment: String? = nil
+    ) async -> ExternalDeliveryResult {
+        guard let cli = resolvedCLIPath() else {
+            return ExternalDeliveryResult(delivered: false, message: "Orca CLI not found on this Mac")
+        }
+        guard !worktreeId.isEmpty else {
+            return ExternalDeliveryResult(delivered: false, message: "Missing Orca worktree identifier")
+        }
+        var args = ["worktree", "set", "--worktree", "id:\(worktreeId)"]
+        if let status = workspaceStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty {
+            args.append(contentsOf: ["--workspace-status", status])
+        }
+        if let comment {
+            args.append(contentsOf: ["--comment", comment])
+        }
+        args.append("--json")
+
+        let res = await runProcess(executable: cli, arguments: args)
+        if res.exitCode == 0,
+           let json = Self.extractJSONObject(from: res.stdout),
+           (json["ok"] as? Bool) == true {
+            return ExternalDeliveryResult(delivered: true, message: "Updated worktree in Orca")
+        }
+        return ExternalDeliveryResult(
+            delivered: false,
+            message: Self.extractErrorMessage(from: res.stdout) ?? "Could not update worktree in Orca"
+        )
+    }
+
+    /// Opens all git-changed files in Orca's native diff viewer for the given worktree.
+    public func openChangedDiffInOrca(worktreeId: String?) async -> Bool {
+        guard let cli = resolvedCLIPath(), let worktreeId, !worktreeId.isEmpty else { return false }
+        let res = await runProcess(
+            executable: cli,
+            arguments: ["file", "open-changed", "--mode", "diff", "--worktree", "id:\(worktreeId)", "--json"]
+        )
+        if res.exitCode == 0,
+           let json = Self.extractJSONObject(from: res.stdout),
+           (json["ok"] as? Bool) == true {
+            _ = await runProcess(executable: "/usr/bin/open", arguments: ["-a", "Orca"])
+            return true
+        }
+        return false
+    }
+
+    /// Creates a brand-new isolated Orca worktree and launches the selected coding agent (`claude`, `codex`, `gemini`, `grok`) in it.
+    public func createWorktreeAgent(
+        repoId: String,
+        name: String,
+        agent: OrcaSpawnAgentChoice,
+        prompt: String,
+        comment: String? = nil
+    ) async -> ExternalDeliveryResult {
+        guard let cli = resolvedCLIPath() else {
+            return ExternalDeliveryResult(delivered: false, message: "Orca CLI not found on this Mac")
+        }
+        let slug = name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        guard !slug.isEmpty else {
+            return ExternalDeliveryResult(delivered: false, message: "Enter a short task name for the new worktree")
+        }
+        var args = [
+            "worktree", "create",
+            "--name", slug,
+            "--repo", "id:\(repoId)",
+            "--no-parent",
+            "--agent", agent.rawValue
+        ]
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPrompt.isEmpty {
+            args.append(contentsOf: ["--prompt", trimmedPrompt])
+        }
+        if let comment, !comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(contentsOf: ["--comment", comment])
+        }
+        args.append("--json")
+
+        let res = await runProcess(executable: cli, arguments: args)
+        if res.exitCode == 0,
+           let json = Self.extractJSONObject(from: res.stdout),
+           (json["ok"] as? Bool) == true {
+            return ExternalDeliveryResult(delivered: true, message: "Launched \(agent.label) in new worktree \"\(slug)\"")
+        }
+        return ExternalDeliveryResult(
+            delivered: false,
+            message: Self.extractErrorMessage(from: res.stdout) ?? "Could not create Orca worktree"
+        )
+    }
+
+    /// Resolves a pending Orca orchestration decision gate with the user's explicit decision text.
+    public func resolveDecisionGate(gateId: String, resolution: String) async -> ExternalDeliveryResult {
+        guard let cli = resolvedCLIPath() else {
+            return ExternalDeliveryResult(delivered: false, message: "Orca CLI not found on this Mac")
+        }
+        let res = await runProcess(
+            executable: cli,
+            arguments: ["orchestration", "gate-resolve", "--id", gateId, "--resolution", resolution, "--json"]
+        )
+        if res.exitCode == 0,
+           let json = Self.extractJSONObject(from: res.stdout),
+           (json["ok"] as? Bool) == true {
+            return ExternalDeliveryResult(delivered: true, message: "Decision gate resolved in Orca")
+        }
+        return ExternalDeliveryResult(
+            delivered: false,
+            message: Self.extractErrorMessage(from: res.stdout) ?? "Could not resolve decision gate"
+        )
+    }
+
+    /// Triggers a scheduled Orca automation immediately on explicit user request.
+    public func runAutomation(id: String, name: String) async -> ExternalDeliveryResult {
+        guard let cli = resolvedCLIPath() else {
+            return ExternalDeliveryResult(delivered: false, message: "Orca CLI not found on this Mac")
+        }
+        let res = await runProcess(executable: cli, arguments: ["automations", "run", id, "--json"])
+        if res.exitCode == 0,
+           let json = Self.extractJSONObject(from: res.stdout),
+           (json["ok"] as? Bool) == true {
+            return ExternalDeliveryResult(delivered: true, message: "Started automation \"\(name)\"")
+        }
+        return ExternalDeliveryResult(
+            delivered: false,
+            message: Self.extractErrorMessage(from: res.stdout) ?? "Could not start automation"
+        )
+    }
+
+    /// Loads bounded on-demand git status + unified diff for a local Orca worktree path.
+    /// Zero background polling, strict size caps (<= 40 files, <= 12 KB per file excerpt) for <50 MB RAM.
+    public func loadWorktreeDiff(path: String, branch: String?) async -> OrcaWorktreeDiffSnapshot {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty, FileManager.default.fileExists(atPath: trimmedPath) else {
+            return OrcaWorktreeDiffSnapshot(
+                worktreePath: trimmedPath,
+                branch: branch,
+                files: [],
+                totalAdditions: 0,
+                totalDeletions: 0,
+                errorMessage: "Worktree directory not available locally."
+            )
+        }
+        let gitBin = "/usr/bin/git"
+        guard FileManager.default.isExecutableFile(atPath: gitBin) else {
+            return OrcaWorktreeDiffSnapshot(
+                worktreePath: trimmedPath,
+                branch: branch,
+                files: [],
+                totalAdditions: 0,
+                totalDeletions: 0,
+                errorMessage: "git binary not found."
+            )
+        }
+
+        async let statusRes = runProcess(executable: gitBin, arguments: ["-C", trimmedPath, "status", "--porcelain=v1", "-uall"])
+        async let unstagedRes = runProcess(executable: gitBin, arguments: ["-C", trimmedPath, "diff", "--no-color", "--unified=3"])
+        async let stagedRes = runProcess(executable: gitBin, arguments: ["-C", trimmedPath, "diff", "--cached", "--no-color", "--unified=3"])
+
+        let (statusOut, unstagedOut, stagedOut) = await (statusRes, unstagedRes, stagedRes)
+        if statusOut.exitCode != 0 {
+            return OrcaWorktreeDiffSnapshot(
+                worktreePath: trimmedPath,
+                branch: branch,
+                files: [],
+                totalAdditions: 0,
+                totalDeletions: 0,
+                errorMessage: "Not a readable git worktree."
+            )
+        }
+
+        let combinedDiff = [stagedOut.stdout, unstagedOut.stdout]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+
+        return Self.parseGitStatusAndDiff(
+            statusOutput: statusOut.stdout,
+            diffOutput: combinedDiff,
+            worktreePath: trimmedPath,
+            branch: branch
+        )
+    }
+
+    /// Pure unit-testable parser turning `git status --porcelain` + unified `git diff` into bounded `OrcaWorktreeDiffSnapshot`.
+    public static func parseGitStatusAndDiff(
+        statusOutput: String,
+        diffOutput: String,
+        worktreePath: String,
+        branch: String?,
+        maxFiles: Int = 40,
+        maxExcerptChars: Int = 10_000
+    ) -> OrcaWorktreeDiffSnapshot {
+        // Split unified diff into per-file sections keyed by relative path
+        var diffByPath: [String: (additions: Int, deletions: Int, excerpt: String)] = [:]
+        let rawSections = diffOutput.components(separatedBy: "\ndiff --git ")
+        for (idx, rawSec) in rawSections.enumerated() {
+            let section = idx == 0
+                ? (rawSec.hasPrefix("diff --git ") ? String(rawSec.dropFirst("diff --git ".count)) : "")
+                : rawSec
+            guard !section.isEmpty else { continue }
+            let lines = section.components(separatedBy: "\n")
+            guard let header = lines.first else { continue }
+            // Header looks like: `a/path/to/file b/path/to/file`
+            let path: String
+            if let bRange = header.range(of: " b/") {
+                path = String(header[bRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                continue
+            }
+
+            var adds = 0
+            var dels = 0
+            var excerptLines: [String] = []
+            var chars = 0
+            var inHunk = false
+            for line in lines.dropFirst() {
+                if line.hasPrefix("@@ ") {
+                    inHunk = true
+                }
+                if inHunk {
+                    if line.hasPrefix("+") && !line.hasPrefix("+++") { adds += 1 }
+                    else if line.hasPrefix("-") && !line.hasPrefix("---") { dels += 1 }
+                    if chars < maxExcerptChars {
+                        excerptLines.append(line)
+                        chars += line.count + 1
+                    }
+                }
+            }
+            if chars >= maxExcerptChars {
+                excerptLines.append("… (diff truncated for low-RAM preview — open in Orca for full file)")
+            }
+            let existing = diffByPath[path]
+            let mergedExcerpt = [existing?.excerpt, excerptLines.joined(separator: "\n")]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            diffByPath[path] = (
+                additions: (existing?.additions ?? 0) + adds,
+                deletions: (existing?.deletions ?? 0) + dels,
+                excerpt: String(mergedExcerpt.prefix(maxExcerptChars + 120))
+            )
+        }
+
+        var files: [OrcaChangedFile] = []
+        var totalAdds = 0
+        var totalDels = 0
+        var totalParsed = 0
+
+        for rawLine in statusOutput.components(separatedBy: .newlines) {
+            guard rawLine.count >= 4 else { continue }
+            let xy = String(rawLine.prefix(2))
+            let rawPath = String(rawLine.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawPath.isEmpty else { continue }
+            // Handle rename syntax `old -> new`
+            let cleanPath: String
+            if let arrow = rawPath.range(of: " -> ") {
+                cleanPath = String(rawPath[arrow.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            } else {
+                cleanPath = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            }
+
+            totalParsed += 1
+            if files.count >= maxFiles { continue }
+
+            let code: String
+            if xy == "??" { code = "?" }
+            else if xy.contains("D") { code = "D" }
+            else if xy.contains("A") { code = "A" }
+            else if xy.contains("R") { code = "R" }
+            else { code = "M" }
+
+            let info = diffByPath[cleanPath]
+            let adds = info?.additions ?? 0
+            let dels = info?.deletions ?? 0
+            totalAdds += adds
+            totalDels += dels
+
+            let excerpt: String
+            if let ex = info?.excerpt, !ex.isEmpty {
+                excerpt = ex
+            } else if code == "?" {
+                excerpt = "New untracked file in worktree (`\(cleanPath)`)."
+            } else {
+                excerpt = "File changed (`\(code)`). Open in Orca to inspect binary or full diff."
+            }
+
+            files.append(OrcaChangedFile(
+                path: cleanPath,
+                statusCode: code,
+                additions: adds,
+                deletions: dels,
+                diffExcerpt: excerpt
+            ))
+        }
+
+        return OrcaWorktreeDiffSnapshot(
+            worktreePath: worktreePath,
+            branch: branch,
+            files: files,
+            totalAdditions: totalAdds,
+            totalDeletions: totalDels,
+            truncatedFilesCount: max(0, totalParsed - files.count)
+        )
+    }
+
+    public static func parseDecisionGates(from stdout: String) -> [OrcaDecisionGate] {
+        guard let json = extractJSONObject(from: stdout),
+              (json["ok"] as? Bool) == true,
+              let result = json["result"] as? [String: Any],
+              let rawGates = result["gates"] as? [[String: Any]] else {
+            return []
+        }
+        return rawGates.compactMap { g in
+            guard let id = g["id"] as? String else { return nil }
+            let status = (g["status"] as? String ?? "pending").lowercased()
+            guard status == "pending" || status == "open" || status == "waiting" else { return nil }
+            let title = cleanText(g["title"] as? String) ?? cleanText(g["summary"] as? String) ?? "Decision gate"
+            let prompt = cleanText(g["prompt"] as? String) ?? cleanText(g["question"] as? String) ?? cleanText(g["description"] as? String) ?? title
+            return OrcaDecisionGate(
+                id: id,
+                title: title,
+                prompt: prompt,
+                taskId: g["taskId"] as? String,
+                worktreeId: g["worktreeId"] as? String,
+                status: status
+            )
+        }
+    }
+
+    public static func parseAutomations(from stdout: String) -> [OrcaAutomationSummary] {
+        guard let json = extractJSONObject(from: stdout),
+              (json["ok"] as? Bool) == true,
+              let result = json["result"] as? [String: Any],
+              let list = result["automations"] as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { a in
+            guard let id = a["id"] as? String,
+                  let name = cleanText(a["name"] as? String) else { return nil }
+            let schedule = cleanText(a["schedule"] as? String) ?? cleanText(a["trigger"] as? String) ?? "scheduled"
+            let provider = cleanText(a["provider"] as? String) ?? "agent"
+            let enabled = (a["enabled"] as? Bool) ?? true
+            let lastStatus = cleanText(a["lastRunStatus"] as? String)
+            return OrcaAutomationSummary(
+                id: id,
+                name: name,
+                schedule: schedule,
+                provider: provider,
+                enabled: enabled,
+                lastRunStatus: lastStatus
+            )
+        }
     }
 
     // MARK: - Pure Parsers & Signal Classifiers (Unit-Testable Without Spawning Processes)
@@ -457,6 +850,10 @@ public actor OrcaBridge {
             let branch = rawBranch?
                 .replacingOccurrences(of: "refs/heads/", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            let workspaceStatus = cleanText(wt["workspaceStatus"] as? String)
+            let worktreeComment = cleanText(wt["comment"] as? String)
+            let isPinned = (wt["isPinned"] as? Bool) ?? false
+            let (linkedLabel, linkedUrl) = Self.extractLinkedWorkItem(from: wt)
 
             for agent in agents {
                 guard let paneKey = agent["paneKey"] as? String else { continue }
@@ -467,9 +864,13 @@ public actor OrcaBridge {
                 let lastAssistant = cleanText(agent["lastAssistantMessage"] as? String)
                 let toolName = cleanText(agent["toolName"] as? String)
                 let toolInput = cleanText(agent["toolInput"] as? String)
+                let parentPaneKey = cleanText(agent["parentPaneKey"] as? String)
+                let isInterrupted = (agent["interrupted"] as? Bool) ?? false
 
+                let stateStartedMs = agent["stateStartedAt"] as? Double
+                let stateStartedAt = stateStartedMs.map { Date(timeIntervalSince1970: $0 / 1000.0) }
                 let updatedMs = (agent["updatedAt"] as? Double)
-                    ?? (agent["stateStartedAt"] as? Double)
+                    ?? stateStartedMs
                     ?? (wt["lastActivityAt"] as? Double)
                     ?? (now.timeIntervalSince1970 * 1000.0)
                 let updatedAt = Date(timeIntervalSince1970: updatedMs / 1000.0)
@@ -546,17 +947,52 @@ public actor OrcaBridge {
                     toolName: toolName,
                     toolInput: toolInput,
                     preview: preview,
-                    lastActivityAt: updatedAt
+                    lastActivityAt: updatedAt,
+                    workspaceStatus: workspaceStatus,
+                    worktreeComment: worktreeComment,
+                    stateStartedAt: stateStartedAt,
+                    linkedIssueLabel: linkedLabel,
+                    linkedIssueUrl: linkedUrl,
+                    isPinned: isPinned,
+                    parentPaneKey: parentPaneKey,
+                    isInterrupted: isInterrupted
                 ))
             }
         }
 
         return sessions.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
             let lhsRank = lhs.state == .working || lhs.state == .blocked ? 2 : (lhs.replyState == .needsYourReply ? 1 : 0)
             let rhsRank = rhs.state == .working || rhs.state == .blocked ? 2 : (rhs.replyState == .needsYourReply ? 1 : 0)
             if lhsRank != rhsRank { return lhsRank > rhsRank }
             return lhs.lastActivityAt > rhs.lastActivityAt
         }
+    }
+
+    private static func extractLinkedWorkItem(from wt: [String: Any]) -> (String?, String?) {
+        if let pr = wt["linkedPR"] as? [String: Any] {
+            let num = (pr["number"] as? Int).map { "PR #\($0)" } ?? cleanText(pr["title"] as? String)
+            return (num, cleanText(pr["url"] as? String))
+        }
+        if let linear = wt["linkedLinearIssue"] as? [String: Any] {
+            let id = cleanText(linear["identifier"] as? String) ?? cleanText(linear["id"] as? String)
+            return (id, cleanText(linear["url"] as? String))
+        }
+        if let linearStr = cleanText(wt["linkedLinearIssue"] as? String) {
+            return (linearStr, linearStr.hasPrefix("http") ? linearStr : nil)
+        }
+        if let issue = wt["linkedIssue"] as? [String: Any] {
+            let num = (issue["number"] as? Int).map { "#\($0)" } ?? cleanText(issue["title"] as? String)
+            return (num, cleanText(issue["url"] as? String))
+        }
+        if let issueNum = wt["linkedIssue"] as? Int {
+            return ("#\(issueNum)", nil)
+        }
+        if let mr = wt["linkedGitLabMR"] as? [String: Any] {
+            let num = (mr["iid"] as? Int).map { "MR !\($0)" } ?? cleanText(mr["title"] as? String)
+            return (num, cleanText(mr["url"] as? String))
+        }
+        return (nil, nil)
     }
 
     public static func resolveSessionTitle(

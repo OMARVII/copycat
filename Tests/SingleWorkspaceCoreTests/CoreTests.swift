@@ -567,4 +567,134 @@ struct CoreTests {
         let html = TeamsMessageFormatter.formatHTML("Line 1\n\nLine 2 & <check>", footerText: "Sent via Single Workspace")
         #expect(html == "<p>Line 1</p><p>&nbsp;</p><p>Line 2 &amp; &lt;check&gt;</p><p>&nbsp;</p><p><em>Sent via Single Workspace</em></p>")
     }
+
+    @Test("Orca ADE parser extracts workspaceStatus, comments, PR links, pinned priority, subagents, gates, automations & git diff")
+    func orcaADETelemetryAndDiffParser() async throws {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let worktrees: [[String: Any]] = [
+            [
+                "repoId": "repo-1",
+                "repo": "api-gateway",
+                "worktreeId": "repo-1::/tmp/wt-pinned",
+                "displayName": "oauth-refresh",
+                "path": "/tmp/wt-pinned",
+                "branch": "refs/heads/feat/oauth-refresh",
+                "workspaceStatus": "in-review",
+                "comment": "All 14 contract tests green",
+                "isPinned": true,
+                "linkedPR": ["number": 418, "url": "https://github.com/acme/api/pull/418"],
+                "agents": [
+                    [
+                        "paneKey": "tab-p:leaf-1",
+                        "agentType": "claude",
+                        "state": "done",
+                        "stateStartedAt": (now.timeIntervalSince1970 - 90) * 1000.0,
+                        "updatedAt": (now.timeIntervalSince1970 - 30) * 1000.0,
+                        "lastAssistantMessage": "Ready for your review on PR #418?"
+                    ],
+                    [
+                        "paneKey": "tab-p:leaf-2",
+                        "parentPaneKey": "tab-p:leaf-1",
+                        "agentType": "codex",
+                        "state": "working",
+                        "stateStartedAt": (now.timeIntervalSince1970 - 45) * 1000.0,
+                        "updatedAt": now.timeIntervalSince1970 * 1000.0,
+                        "toolName": "run_command",
+                        "toolInput": "swift test"
+                    ]
+                ]
+            ]
+        ]
+
+        let sessions = OrcaBridge.parseSessions(worktrees: worktrees, terminalIndex: [:], now: now)
+        #expect(sessions.count == 2)
+        let child = sessions.first { $0.paneKey == "tab-p:leaf-2" }
+        #expect(child?.isPinned == true)
+        #expect(child?.workspaceStatus == "in-review")
+        #expect(child?.worktreeComment == "All 14 contract tests green")
+        #expect(child?.linkedIssueLabel == "PR #418")
+        #expect(child?.linkedIssueUrl == "https://github.com/acme/api/pull/418")
+        #expect(child?.parentPaneKey == "tab-p:leaf-1")
+        #expect(child?.stateStartedAt != nil)
+
+        // Git status + unified diff parser
+        let statusOut = """
+         M Sources/Auth.swift
+        ?? Sources/NewHelper.swift
+        R  Sources/Old.swift -> Sources/Renamed.swift
+        """
+        let diffOut = """
+        diff --git a/Sources/Auth.swift b/Sources/Auth.swift
+        --- a/Sources/Auth.swift
+        +++ b/Sources/Auth.swift
+        @@ -1,3 +1,4 @@
+         let a = 1
+        -let b = 2
+        +let b = 3
+        +let c = 4
+        """
+        let snap = OrcaBridge.parseGitStatusAndDiff(
+            statusOutput: statusOut,
+            diffOutput: diffOut,
+            worktreePath: "/tmp/wt-pinned",
+            branch: "feat/oauth-refresh"
+        )
+        #expect(snap.files.count == 3)
+        #expect(snap.totalAdditions == 2)
+        #expect(snap.totalDeletions == 1)
+        #expect(snap.files[0].statusCode == "M")
+        #expect(snap.files[1].statusCode == "?")
+        #expect(snap.files[2].path == "Sources/Renamed.swift")
+        #expect(snap.files[2].statusCode == "R")
+
+        // Decision gates & Automations JSON parsers
+        let gatesJSON = #"{"ok":true,"result":{"gates":[{"id":"g-1","title":"Deploy check","prompt":"Approve prod migration?","worktreeId":"repo-1::/tmp/wt-pinned","status":"pending"},{"id":"g-2","title":"Old","status":"resolved"}]}}"#
+        let gates = OrcaBridge.parseDecisionGates(from: gatesJSON)
+        #expect(gates.count == 1)
+        #expect(gates[0].id == "g-1")
+
+        let autoJSON = #"{"ok":true,"result":{"automations":[{"id":"a-1","name":"Daily review","schedule":"daily 09:00","provider":"codex","enabled":true}]}}"#
+        let autos = OrcaBridge.parseAutomations(from: autoJSON)
+        #expect(autos.count == 1)
+        #expect(autos[0].name == "Daily review")
+
+        // SQLite roundtrip for new Orca ADE columns + worktree metadata update
+        let db = try LocalDatabase(path: ":memory:")
+        let td = ThreadDetail(
+            summary: InboxRowSummary(
+                id: "orca-pane-tab-p:leaf-1",
+                source: .orca,
+                scope: .work,
+                bucket: .needsYou,
+                priority: .high,
+                isUnread: true,
+                senderName: "Claude",
+                projectName: "api-gateway",
+                title: "oauth-refresh",
+                preview: "Ready",
+                agentHarness: .claude,
+                agentState: .waiting,
+                updatedAt: now,
+                orcaWorkspaceId: "repo-1::/tmp/wt-pinned",
+                worktreePath: "/tmp/wt-pinned",
+                workspaceStatus: "in-progress",
+                worktreeComment: "Initial note",
+                stateStartedAt: now,
+                linkedIssueLabel: "PR #418",
+                linkedIssueUrl: "https://github.com/acme/api/pull/418",
+                isPinned: true,
+                parentPaneKey: nil
+            ),
+            whereLabel: "api-gateway",
+            messages: []
+        )
+        try await db.upsertThread(td)
+        try await db.updateOrcaWorktreeMetadata(worktreeId: "repo-1::/tmp/wt-pinned", workspaceStatus: "in-review", comment: "Updated checkpoint")
+        let fetched = try await db.fetchThreadDetail(id: "orca-pane-tab-p:leaf-1")
+        #expect(fetched?.summary.worktreePath == "/tmp/wt-pinned")
+        #expect(fetched?.summary.workspaceStatus == "in-review")
+        #expect(fetched?.summary.worktreeComment == "Updated checkpoint")
+        #expect(fetched?.summary.linkedIssueLabel == "PR #418")
+        #expect(fetched?.summary.isPinned == true)
+    }
 }

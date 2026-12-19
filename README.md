@@ -20,13 +20,13 @@
 Switching between coding agent terminals, Microsoft Teams chats/channels, and Outlook emails destroys deep focus. **Copycat** puts every high-signal conversation and live coding agent in one translucent, keyboard-first macOS app — and bridges human conversations directly into your coding agents.
 
 - **Human ↔ Coding Agent Handoff (`A` / `⌘⇧A`) — Copycat's Unfair Moat**
-  - Hand off any Teams message, Teams channel post, or Outlook email directly into a running **Orca** coding agent session with pre-filled context.
-  - Both threads stay bidirectionally linked (`🔗 Handed off to Claude · api-gateway`) — and once the agent finishes, click **Draft reply →** to pre-fill the Teams/Outlook composer with the agent's update (strictly un-sent until you review and hit `⌘↵`).
+  - Hand off any Teams message, Teams channel post, or Outlook email directly into a running **Orca** coding agent session **or spin up a fresh isolated Orca worktree agent** on any repo with pre-filled context.
+  - Both threads stay bidirectionally linked (`Handed off to Claude · api-gateway`) — and once the agent finishes, click **Draft reply →** to pre-fill the Teams/Outlook composer with the agent's update (strictly un-sent until you review and hit `⌘↵`).
 - **Structured Workspaces — Unified or Dedicated (`⌘1` – `⌘4`)**
   - **All Inbox (`⌘1`):** Groups conversations cleanly **By Source** (`Teams · Outlook · Agents`) with collapsible sections and inline `/` filtering — or toggle **Timeline** in one click.
   - **Teams (`⌘2`):** Native split-pane workspace separating **Direct Messages**, **Group Chats**, and **Subscribed Channels (`#`)** with real channel thread replies (`graphs__reply_to_channel_message`).
   - **Outlook (`⌘3`):** Native split-pane email client with clickable links, Markdown & code-block rendering, collapsible quoted history, **To / CC** visibility, attachment chips, two-way Read/Unread sync (`U`), and **Reply / Reply all**.
-  - **Orca Coding Agents (`⌘4` / `⌘⇧O`):** Switch instantly between **By Project** (exact Orca project tree + live terminal stream + `Stop ⌃C`) and **Unified Flow** (target-locked cross-agent stream).
+  - **Orca Coding Agents (`⌘4` / `⌘⇧O`):** Full Orca-class agent command center — **By Project** tree (pinned worktrees, subagent nesting, scheduled **Automations**, **`+ New` worktree launcher `⌘⇧T`**) or **Unified Flow**, plus **`Chat | Diff | Terminal`** (`D` / `T`) with native color-coded git diff review + 1-click file comments back to the agent, live board status (`Todo` / `In progress` / `In review` / `Completed`), editable checkpoint notes, linked PR/Issue pills, and **Orchestration Decision Gate** resolution.
 - **Universal Quick Compose (`C` / `⌘N`) & Time-Based Snooze (`H`)**
   - Compose new Outlook emails (with colleague autocomplete + CC) or jump straight into Teams chats/channels from anywhere — always protected by the **5-second `Undo Z` safety grace bar**.
   - Snooze any thread until **Later today (+3h)**, **Tomorrow morning (9:00 AM)**, or **Next Monday** (`1`/`2`/`3`) — automatically waking back into **Needs reply** right on schedule.

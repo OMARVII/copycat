@@ -116,6 +116,11 @@ struct RootShellView: View {
                     .transition(modalTransition)
             }
 
+            if controller.isNewAgentModalOpen {
+                NewOrcaAgentOverlay(controller: controller)
+                    .transition(modalTransition)
+            }
+
             if controller.showShortcutsOverlay {
                 ShortcutsHelpOverlay(controller: controller)
                     .transition(modalTransition)

@@ -20,6 +20,18 @@ struct CommandPaletteView: View {
                 controller.closePalette()
                 controller.openCompose()
             },
+            PaletteCommand(id: "cmd-new-agent", label: "New Orca Worktree Agent…", hotkey: "⌘⇧T") {
+                controller.closePalette()
+                controller.openNewAgentModal()
+            },
+            PaletteCommand(id: "cmd-agent-diff", label: "Review Agent Git Diff", hotkey: "D") {
+                controller.closePalette()
+                if controller.activeThread?.summary.source == .orca {
+                    controller.selectAgentTab(.diff)
+                } else {
+                    controller.destination = .agents
+                }
+            },
             PaletteCommand(id: "cmd-inbox", label: "Go to All Inbox", hotkey: "⌘1") {
                 controller.closePalette()
                 controller.selectInboxRoot()

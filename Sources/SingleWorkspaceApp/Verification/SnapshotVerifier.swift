@@ -182,6 +182,65 @@ enum SnapshotVerifier {
             await capture("15-quick-compose-modal.png")
             controller.closeCompose()
 
+            // New Loop 2 QA captures: Native Orca Agent Git Diff Review + New Orca Worktree Agent modal
+            controller.destination = .agents
+            controller.orcaViewMode = .agentChats
+            if let first = controller.filteredOrcaSessions.first?.id {
+                controller.selectedOrcaSessionId = first
+                await controller.openThread(id: first)
+                controller.activeAgentTab = .diff
+                controller.activeWorktreeDiff = OrcaWorktreeDiffSnapshot(
+                    worktreePath: "/tmp/demo/api-gateway",
+                    branch: "feat/oauth-pkce-refresh",
+                    files: [
+                        OrcaChangedFile(
+                            path: "Sources/Auth/OAuthRefreshCoordinator.swift",
+                            statusCode: "M",
+                            additions: 24,
+                            deletions: 6,
+                            diffExcerpt: """
+                            @@ -41,8 +41,16 @@ actor OAuthRefreshCoordinator {
+                                 func refreshIfNeeded(for response: HTTPURLResponse) async throws -> TokenPair {
+                            -        if let active = currentTokens {
+                            -            return active
+                            +        if let inFlight = refreshTask {
+                            +            return try await inFlight.value
+                                     }
+                            +        let task = Task { try await performRFC8414Refresh() }
+                            +        refreshTask = task
+                            +        defer { refreshTask = nil }
+                            +        return try await task.value
+                                 }
+                            """
+                        ),
+                        OrcaChangedFile(
+                            path: "Tests/AuthTests/OAuthRefreshTests.swift",
+                            statusCode: "A",
+                            additions: 38,
+                            deletions: 0,
+                            diffExcerpt: """
+                            @@ -0,0 +1,10 @@
+                            +import Testing
+                            +@Test("Concurrent 401 refresh deduplication")
+                            +func deduplicatesParallel401s() async throws {
+                            +    // Ensures only one refresh token exchange fires under burst traffic
+                            +}
+                            """
+                        )
+                    ],
+                    totalAdditions: 62,
+                    totalDeletions: 6
+                )
+                controller.selectedDiffFilePath = "Sources/Auth/OAuthRefreshCoordinator.swift"
+                await capture("16-agent-diff-review.png")
+                controller.activeAgentTab = .chat
+                controller.activeWorktreeDiff = nil
+            }
+
+            controller.openNewAgentModal()
+            await capture("17-new-orca-agent-modal.png")
+            controller.closeNewAgentModal()
+
             await populateBreakUIFixture(controller: controller)
             controller.destination = .inbox
             controller.activeBucket = .needsYou
@@ -227,6 +286,9 @@ enum SnapshotVerifier {
             TeamsChannelDescriptor(teamId: "t-eng", teamName: "Platform", channelId: "c-gen", displayName: "General")
         ]
         controller.subscribedChannelIds = ["t-eng|c-rel", "t-eng|c-ai"]
+        controller.orcaAutomations = [
+            OrcaAutomationSummary(id: "auto-1", name: "Morning PR review", schedule: "weekdays 09:00", provider: "codex", enabled: true, lastRunStatus: "ok")
+        ]
         controller.orcaProjects = [
             OrcaProjectGroup(id: "r1", name: "api-gateway", path: "~/projects/api-gateway"),
             OrcaProjectGroup(id: "r2", name: "web-dashboard", path: "~/projects/web-dashboard"),
@@ -394,7 +456,14 @@ enum SnapshotVerifier {
                     orcaWorkspaceId: "ws-api",
                     orcaTerminalId: "term_demo_1",
                     branchName: "feat/oauth-pkce-refresh",
-                    toolActivity: "run_command: swift test --filter OAuthRefreshTests"
+                    toolActivity: "run_command: swift test --filter OAuthRefreshTests",
+                    worktreePath: "/tmp/demo/api-gateway",
+                    workspaceStatus: "in-progress",
+                    worktreeComment: "RFC 8414 discovery green; verifying concurrent 401 refresh",
+                    stateStartedAt: now.addingTimeInterval(-192),
+                    linkedIssueLabel: "PR #418",
+                    linkedIssueUrl: "https://github.com/acme/api-gateway/pull/418",
+                    isPinned: true
                 ),
                 whereLabel: "api-gateway · feat/oauth-pkce-refresh · Antigravity",
                 messages: [
