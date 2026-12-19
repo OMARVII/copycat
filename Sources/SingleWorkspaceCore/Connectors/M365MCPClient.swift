@@ -400,6 +400,18 @@ public actor M365MCPClient {
         }
     }
 
+    #if DEBUG
+    /// Lets tests act as a signed-in user without a real account or the Keychain.
+    func useTestSession(endpointURL: String) {
+        didLoadStoredTokens = true
+        endpointURLString = endpointURL
+        tokens = StoredOAuthTokens(
+            endpointURL: endpointURL, clientId: "test", accessToken: "test", refreshToken: nil,
+            expiresAt: .distantFuture, tokenEndpointURL: endpointURL
+        )
+    }
+    #endif
+
     public func isSignedIn() -> Bool {
         guard let tokens, !endpointURLString.isEmpty else { return false }
         return tokens.endpointURL == endpointURLString

@@ -140,7 +140,7 @@ struct RootShellView: View {
                 VStack {
                     Spacer()
                     SonnerToastPill(toast: toast) {
-                        Task { await controller.undoLastAction() }
+                        Task { await controller.undoFromToast(toast) }
                     }
                     .padding(.bottom, 22)
                 }

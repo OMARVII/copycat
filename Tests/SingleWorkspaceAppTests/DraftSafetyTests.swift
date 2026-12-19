@@ -128,7 +128,10 @@ struct DraftSafetyTests {
         controller.draftText = "Longer reply, not ready"
         await controller.openThread(id: maya)
 
-        await controller.sendComposedTeamsMessage(threadId: sam, text: "Quick heads-up")
+        controller.composeDraft.channel = .teams
+        controller.composeDraft.teamsThreadId = sam
+        controller.composeDraft.body = "Quick heads-up"
+        await controller.sendComposeDraft()
 
         #expect(controller.sendingThreadIds == [sam])
         #expect(controller.openThreadId == maya)

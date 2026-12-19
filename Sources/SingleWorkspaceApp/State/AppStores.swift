@@ -38,6 +38,46 @@ public enum UndoEntry: Sendable {
     case unread(threadId: String, previousUnread: Bool)
 }
 
+/// The contents of the New Message window. Held by the controller so closing the window never discards it.
+public struct ComposeDraft: Equatable, Sendable {
+    public enum Channel: String, CaseIterable, Identifiable, Sendable {
+        case outlook = "Email"
+        case teams = "Teams"
+        case newTeamsDM = "New DM"
+        public var id: String { rawValue }
+    }
+
+    /// The email being forwarded.
+    public struct Forward: Equatable, Sendable {
+        public let threadId: String
+        public let messageId: String
+    }
+
+    public var channel: Channel = .outlook
+    public var to: String = ""
+    public var cc: String = ""
+    public var subject: String = ""
+    public var body: String = ""
+    public var teamsThreadId: String = ""
+    public var forward: Forward?
+
+    public init() {}
+
+    /// The subject of a forward is filled in for the user, so it doesn't count as something they wrote.
+    public var isEmpty: Bool {
+        [to, cc, forward == nil ? subject : "", body].allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+}
+
+/// A message or an Outlook change (delete, archive, move) waiting out its undo window, with what it takes to undo it.
+private struct PendingSend {
+    let actionId: String
+    let targetLabel: String
+    let threadId: String?
+    var isOutlookChange = false
+    let restore: @MainActor () -> Void
+}
+
 public struct KeyHUDPayload: Identifiable, Equatable, Sendable {
     public let id = UUID()
     public let keycap: String
@@ -120,6 +160,7 @@ public final class WorkspaceController {
     public var snoozeTargetRow: InboxRowSummary? = nil
     public var handoffSourceThread: ThreadDetail? = nil
     public var isComposeOpen: Bool = false
+    public var composeDraft = ComposeDraft()
     public var isNewAgentModalOpen: Bool = false
     public var collapsedInboxSections: Set<String> = []
 
@@ -182,7 +223,6 @@ public final class WorkspaceController {
     public var isLoadingChannels: Bool = false
     public var outlookMailFolders: [OutlookMailFolder] = []
     public var isLoadingMailFolders: Bool = false
-    public var forwardSourceThread: ThreadDetail? = nil
     public var isFluidUIModalOpen: Bool = false
     public var pendingRemovedThreadIds: Set<String> = []
     public var upcomingEvents: [CalendarEventSummary] = []
@@ -251,14 +291,6 @@ public final class WorkspaceController {
         case handoff
     }
 
-    private struct PendingOutboxUndoEntry {
-        let actionId: String
-        let threadId: String
-        let body: String
-        let restoreComposerDraft: Bool
-        var restorePendingRemoval: Bool = false
-    }
-    private var pendingOutboxUndoStack: [PendingOutboxUndoEntry] = []
     public var orcaRuntimeConnected: Bool = false
     public var orcaStatusNote: String = "Checking local Orca…"
 
@@ -306,6 +338,8 @@ public final class WorkspaceController {
     /// The conversation whose text the composer holds. Nil while the next one is still loading.
     private var composerThreadId: String? = nil
     private var undoStack: [UndoEntry] = []
+    private var pendingSends: [PendingSend] = []
+    private var heldComposeDrafts: [ComposeDraft] = []
     private var knownNotifiedRowStamps: [String: Double] = [:]
     private var didSeedNotificationBaseline: Bool = false
     private var didBootstrap: Bool = false
@@ -453,7 +487,6 @@ public final class WorkspaceController {
         snoozeTargetRow = nil
         handoffSourceThread = nil
         isComposeOpen = false
-        forwardSourceThread = nil
         isNewAgentModalOpen = false
         isFluidUIModalOpen = false
         showShortcutsOverlay = false
@@ -1035,8 +1068,13 @@ public final class WorkspaceController {
 
     public func openCompose() {
         dismissAllOverlays()
-        forwardSourceThread = nil
         rebuildKnownContacts()
+        if composeDraft.isEmpty {
+            composeDraft = heldComposeDrafts.popLast() ?? ComposeDraft()
+            if composeDraft.isEmpty && destination == .teams {
+                composeDraft.channel = .teams
+            }
+        }
         withAnimation(DreamMotion.modalEnter) {
             isComposeOpen = true
         }
@@ -1046,17 +1084,62 @@ public final class WorkspaceController {
         let target = thread ?? activeThread
         guard let target, target.summary.source == .outlook else { return }
         dismissAllOverlays()
-        forwardSourceThread = target
         rebuildKnownContacts()
+        if composeDraft.forward?.threadId != target.id {
+            // Whatever else was being written waits in New Message.
+            if !composeDraft.isEmpty { heldComposeDrafts.append(composeDraft) }
+            if let index = heldComposeDrafts.lastIndex(where: { $0.forward?.threadId == target.id }) {
+                composeDraft = heldComposeDrafts.remove(at: index)
+            } else {
+                var draft = ComposeDraft()
+                let subject = target.summary.title
+                draft.subject = subject.lowercased().hasPrefix("fwd:") ? subject : "Fwd: \(subject)"
+                draft.forward = .init(threadId: target.id, messageId: target.summary.externalId ?? "")
+                composeDraft = draft
+            }
+        }
         withAnimation(DreamMotion.modalEnter) {
             isComposeOpen = true
+        }
+    }
+
+    public func discardComposeDraft() {
+        composeDraft = ComposeDraft()
+        closeCompose()
+    }
+
+    /// Sends what is in the New Message window. The draft comes back on undo or failed delivery.
+    public func sendComposeDraft() async {
+        let draft = composeDraft
+        let body = draft.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty || draft.forward != nil else { return }
+        composeDraft = ComposeDraft()
+        closeCompose()
+        if await !queueComposeDraft(draft) { returnComposeDraft(draft) }
+    }
+
+    /// Returns whether the message was queued.
+    private func queueComposeDraft(_ draft: ComposeDraft) async -> Bool {
+        if let forward = draft.forward { return await forwardOutlookEmail(draft, forward) }
+        switch draft.channel {
+        case .outlook: return await sendNewOutlookEmail(draft)
+        case .teams: return await sendComposedTeamsMessage(draft)
+        case .newTeamsDM: return await sendNewTeamsDM(draft)
+        }
+    }
+
+    /// Puts an unsent message back without touching anything written since.
+    private func returnComposeDraft(_ draft: ComposeDraft) {
+        if composeDraft.isEmpty {
+            composeDraft = draft
+        } else if composeDraft != draft {
+            heldComposeDrafts.append(draft)
         }
     }
 
     public func closeCompose() {
         withAnimation(DreamMotion.modalExit) {
             isComposeOpen = false
-            forwardSourceThread = nil
         }
     }
 
@@ -1088,49 +1171,112 @@ public final class WorkspaceController {
         }
     }
 
-    public func sendNewOutlookEmail(to: [String], cc: [String], subject: String, body: String) async {
-        guard await m365MCP.isSignedIn() else {
-            showToast(ToastPayload(message: "Sign in to Microsoft 365 in Connections to send email", isError: true))
-            return
-        }
+    private func addressList(_ field: String) -> [String] {
+        field.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    private func sendNewOutlookEmail(_ draft: ComposeDraft) async -> Bool {
+        let to = addressList(draft.to)
+        let cc = addressList(draft.cc)
         let targetLabel = to.first ?? "Recipient"
+        return await enqueueComposed(
+            draft, source: .outlook, to: targetLabel, countdown: "Sending email to \(targetLabel) in 5s…"
+        ) { mcp, body in
+            await mcp.sendNewOutlookMail(to: to, cc: cc, subject: draft.subject, body: body)
+        }
+    }
+
+    private func forwardOutlookEmail(_ draft: ComposeDraft, _ forward: ComposeDraft.Forward) async -> Bool {
+        guard !forward.messageId.isEmpty else {
+            showToast(ToastPayload(message: "Missing Outlook message ID", isError: true))
+            return false
+        }
+        let to = addressList(draft.to)
+        let targetLabel = to.first ?? "Recipient"
+        return await enqueueComposed(
+            draft, source: .outlook, to: targetLabel, countdown: "Forwarding to \(targetLabel) in 5s…"
+        ) { mcp, body in
+            await mcp.forwardOutlookMail(messageId: forward.messageId, to: to, comment: body)
+        }
+    }
+
+    private func sendNewTeamsDM(_ draft: ComposeDraft) async -> Bool {
+        let recipients = addressList(draft.to)
+        guard recipients.count == 1, let email = recipients.first, email.contains("@") else {
+            showToast(ToastPayload(message: "Enter one colleague's work email address", isError: true))
+            return false
+        }
+        let name = knownContacts.first { $0.email.caseInsensitiveCompare(email) == .orderedSame }?.name ?? email
+        return await enqueueComposed(
+            draft, source: .teams, to: name, countdown: "Sending Teams DM to \(name) in 5s…"
+        ) { mcp, body in
+            await mcp.createAndSendTeamsDM(recipientEmail: email, recipientName: name, text: body)
+        }
+    }
+
+    /// Queues a message that doesn't belong to a conversation yet. Returns whether it was queued.
+    private func enqueueComposed(
+        _ draft: ComposeDraft,
+        source: SourceKind,
+        to targetLabel: String,
+        countdown: String,
+        deliver: @escaping @Sendable (M365MCPClient, String) async -> ExternalDeliveryResult
+    ) async -> Bool {
+        guard await m365MCP.isSignedIn() else {
+            showToast(ToastPayload(message: "Sign in to Microsoft 365 in Connections to send", isError: true))
+            return false
+        }
+        let body = draft.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let mcp = self.m365MCP
-        showKeyHUD("⌘↵", "Sending in 5s")
-        let mailTempId = "compose-mail-\(UUID().uuidString)"
-        if let action = try? await outboxEngine.enqueue(
-            threadId: mailTempId,
-            source: .outlook,
+        showKeyHUD("⌘↵", draft.forward == nil ? "Sending in 5s" : "Forwarding in 5s")
+        guard let action = try? await outboxEngine.enqueue(
+            threadId: "compose-\(UUID().uuidString)",
+            source: source,
             targetLabel: targetLabel,
             body: body,
             originalDraft: nil,
-            performDelivery: { _ in
-                await mcp.sendNewOutlookMail(to: to, cc: cc, subject: subject, body: body)
-            },
-            onResult: { [weak self] completedAction, result in
+            performDelivery: { _ in await deliver(mcp, body) },
+            onResult: { [weak self] action, result in
                 await MainActor.run {
-                    self?.pendingOutboxUndoStack.removeAll { $0.actionId == completedAction.id }
-                    self?.showToast(ToastPayload(message: result.delivered ? result.message : "Not sent: \(result.message)", isError: !result.delivered))
+                    guard let self else { return }
+                    self.pendingSends.removeAll { $0.actionId == action.id }
                     if result.delivered {
-                        Task { await self?.syncM365(silent: true) }
+                        self.showToast(ToastPayload(message: result.message))
+                        Task { await self.syncM365(silent: true) }
+                    } else {
+                        self.returnComposeDraft(draft)
+                        self.showToast(ToastPayload(message: "Not sent: \(result.message). Press C to get it back", isError: true))
                     }
                 }
             }
-        ) {
-            pendingOutboxUndoStack.append(PendingOutboxUndoEntry(
-                actionId: action.id,
-                threadId: mailTempId,
-                body: body,
-                restoreComposerDraft: false
-            ))
-            showToast(ToastPayload(message: "Sending email to \(targetLabel) in 5s…", isPendingOutbox: true, undoActionId: action.id))
+        ) else {
+            showToast(ToastPayload(message: "Couldn't queue the message", isError: true))
+            return false
         }
+        pendingSends.append(PendingSend(
+            actionId: action.id,
+            targetLabel: targetLabel,
+            threadId: nil,
+            restore: { [weak self] in
+                self?.returnComposeDraft(draft)
+                self?.openCompose()
+            }
+        ))
+        showToast(ToastPayload(message: countdown, isPendingOutbox: true, undoActionId: action.id))
+        return true
     }
 
     /// Sends a Teams message directly from Quick Compose (`C`) WITHOUT opening/hijacking `activeThread`,
     /// blanking split panes in Outlook/Agents, or overwriting any existing unsent draft for that chat.
-    public func sendComposedTeamsMessage(threadId: String, text: String) async {
-        guard let detail = try? await database.fetchThreadDetail(id: threadId) else { return }
-        await enqueueHumanReply(thread: detail, text: text, replyAll: false, clearComposerDraft: false)
+    /// Returns whether the message was queued.
+    func sendComposedTeamsMessage(_ draft: ComposeDraft) async -> Bool {
+        guard let detail = try? await database.fetchThreadDetail(id: draft.teamsThreadId) else {
+            showToast(ToastPayload(message: "Conversation not found — sync and try again", isError: true))
+            return false
+        }
+        return await enqueueHumanReply(
+            thread: detail, text: draft.body, replyAll: false, clearComposerDraft: false, composed: draft
+        )
     }
 
     // MARK: - Teams Channels Subscription
@@ -1837,8 +1983,7 @@ public final class WorkspaceController {
             onResult: { [weak self] completed, result in
                 await MainActor.run {
                     guard let self else { return }
-                    self.pendingOutboxUndoStack.removeAll { $0.actionId == completed.id }
-                    self.sendingThreadIds.remove(threadId)
+                    self.finishPendingSend(actionId: completed.id, threadId: threadId)
                     self.pendingRemovedThreadIds.remove(threadId)
                     if result.delivered {
                         Task {
@@ -1855,12 +2000,15 @@ public final class WorkspaceController {
                 }
             }
         ) {
-            pendingOutboxUndoStack.append(PendingOutboxUndoEntry(
+            pendingSends.append(PendingSend(
                 actionId: action.id,
+                targetLabel: row.title,
                 threadId: threadId,
-                body: "",
-                restoreComposerDraft: false,
-                restorePendingRemoval: true
+                isOutlookChange: true,
+                restore: { [weak self] in
+                    self?.pendingRemovedThreadIds.remove(threadId)
+                    self?.applyLocalFilter()
+                }
             ))
             showToast(ToastPayload(
                 message: pendingToast,
@@ -1872,94 +2020,6 @@ public final class WorkspaceController {
             pendingRemovedThreadIds.remove(threadId)
             applyLocalFilter()
             showToast(ToastPayload(message: "Could not schedule Outlook action", isError: true))
-        }
-    }
-
-    public func forwardOutlookEmail(sourceThread: ThreadDetail, to: [String], comment: String) async {
-        guard await m365MCP.isSignedIn() else {
-            showToast(ToastPayload(message: "Sign in to Microsoft 365 in Connections to forward email", isError: true))
-            return
-        }
-        guard let msgId = sourceThread.summary.externalId, !msgId.isEmpty else {
-            showToast(ToastPayload(message: "Missing Outlook message ID", isError: true))
-            return
-        }
-        let targetLabel = to.first ?? "Recipient"
-        let mcp = self.m365MCP
-        showKeyHUD("⌘↵", "Forwarding in 5s")
-        if let action = try? await outboxEngine.enqueue(
-            threadId: "forward-\(sourceThread.id)",
-            source: .outlook,
-            targetLabel: targetLabel,
-            body: comment,
-            originalDraft: nil,
-            performDelivery: { _ in
-                await mcp.forwardOutlookMail(messageId: msgId, to: to, comment: comment)
-            },
-            onResult: { [weak self] completed, result in
-                await MainActor.run {
-                    self?.pendingOutboxUndoStack.removeAll { $0.actionId == completed.id }
-                    self?.showToast(ToastPayload(message: result.message, isError: !result.delivered))
-                }
-            }
-        ) {
-            pendingOutboxUndoStack.append(PendingOutboxUndoEntry(
-                actionId: action.id,
-                threadId: "forward-\(sourceThread.id)",
-                body: comment,
-                restoreComposerDraft: false
-            ))
-            showToast(ToastPayload(
-                message: "Forwarding to \(targetLabel) in 5s…",
-                isPendingOutbox: true,
-                undoActionId: action.id
-            ))
-        }
-    }
-
-    public func sendNewTeamsDM(recipientEmail: String, recipientName: String, text: String) async {
-        guard await m365MCP.isSignedIn() else {
-            showToast(ToastPayload(message: "Sign in to Microsoft 365 in Connections to send on Teams", isError: true))
-            return
-        }
-        let cleanEmail = recipientEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleanEmail.contains("@") else {
-            showToast(ToastPayload(message: "Enter a colleague's work email address", isError: true))
-            return
-        }
-        let label = recipientName.isEmpty ? cleanEmail : recipientName
-        let mcp = self.m365MCP
-        showKeyHUD("⌘↵", "Sending in 5s")
-        if let action = try? await outboxEngine.enqueue(
-            threadId: "new-teams-dm-\(UUID().uuidString)",
-            source: .teams,
-            targetLabel: label,
-            body: text,
-            originalDraft: nil,
-            performDelivery: { _ in
-                await mcp.createAndSendTeamsDM(recipientEmail: cleanEmail, recipientName: label, text: text)
-            },
-            onResult: { [weak self] completed, result in
-                await MainActor.run {
-                    self?.pendingOutboxUndoStack.removeAll { $0.actionId == completed.id }
-                    self?.showToast(ToastPayload(message: result.message, isError: !result.delivered))
-                    if result.delivered {
-                        Task { await self?.syncM365(silent: true) }
-                    }
-                }
-            }
-        ) {
-            pendingOutboxUndoStack.append(PendingOutboxUndoEntry(
-                actionId: action.id,
-                threadId: action.threadId,
-                body: text,
-                restoreComposerDraft: false
-            ))
-            showToast(ToastPayload(
-                message: "Sending Teams DM to \(label) in 5s…",
-                isPendingOutbox: true,
-                undoActionId: action.id
-            ))
         }
     }
 
@@ -2131,18 +2191,22 @@ public final class WorkspaceController {
         await enqueueHumanReply(thread: thread, text: draftText, replyAll: useReplyAll, clearComposerDraft: true)
     }
 
+    /// Text that is undone or not delivered goes back to the reply composer, or to New Message if it was `composed` there.
+    /// Returns whether it was queued.
+    @discardableResult
     private func enqueueHumanReply(
         thread: ThreadDetail,
         text: String,
         replyAll: Bool,
-        clearComposerDraft: Bool
-    ) async {
+        clearComposerDraft: Bool,
+        composed: ComposeDraft? = nil
+    ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         // Synchronous per-thread reentrancy lock BEFORE any await prevents double-send on rapid ⌘↵ / double-click.
         guard !sendingThreadIds.contains(thread.id) else {
             showToast(ToastPayload(message: "A message is already sending to this conversation", isError: true))
-            return
+            return false
         }
         sendingThreadIds.insert(thread.id)
 
@@ -2150,12 +2214,12 @@ public final class WorkspaceController {
             guard await m365MCP.isSignedIn() else {
                 sendingThreadIds.remove(thread.id)
                 showToast(ToastPayload(message: "Sign in to Microsoft 365 in Connections to send", isError: true))
-                return
+                return false
             }
             guard let extId = thread.summary.externalId, !extId.isEmpty else {
                 sendingThreadIds.remove(thread.id)
                 showToast(ToastPayload(message: "Missing external conversation ID — refresh sync first", isError: true))
-                return
+                return false
             }
         }
 
@@ -2174,7 +2238,7 @@ public final class WorkspaceController {
         }
         showKeyHUD("⌘↵", "Sending in 5s")
 
-        if let action = try? await outboxEngine.enqueue(
+        guard let action = try? await outboxEngine.enqueue(
             threadId: thread.id,
             source: thread.summary.source,
             targetLabel: targetLabel,
@@ -2212,11 +2276,10 @@ public final class WorkspaceController {
                     return ExternalDeliveryResult(delivered: false, message: "\(threadSummary.source.fullConnectorName) sending is not yet connected")
                 }
             },
-            onResult: { [weak self] completedAction, result in
+            onResult: { [weak self] action, result in
                 await MainActor.run {
                     guard let self else { return }
-                    self.pendingOutboxUndoStack.removeAll { $0.actionId == completedAction.id }
-                    self.sendingThreadIds.remove(threadSummary.id)
+                    self.finishPendingSend(actionId: action.id, threadId: threadSummary.id)
                     if result.delivered {
                         Task {
                             let sentMsg = MessageItem(
@@ -2240,35 +2303,83 @@ public final class WorkspaceController {
                             self.showToast(ToastPayload(message: result.message))
                         }
                     } else {
-                        if clearComposerDraft {
-                            if self.openThreadId == threadSummary.id && self.draftText.isEmpty {
-                                self.draftText = trimmed
-                            } else if self.unsentDrafts[threadSummary.id] == nil {
-                                self.unsentDrafts[threadSummary.id] = trimmed
-                            }
+                        if let composed {
+                            self.returnComposeDraft(composed)
+                        } else {
+                            self.returnReplyText(trimmed, threadId: threadSummary.id, replyAll: replyAll)
                         }
                         self.showToast(ToastPayload(message: "Not sent: \(result.message)", isError: true))
                     }
                 }
             }
-        ) {
-            pendingOutboxUndoStack.append(PendingOutboxUndoEntry(
-                actionId: action.id,
-                threadId: thread.id,
-                body: trimmed,
-                restoreComposerDraft: clearComposerDraft
-            ))
-            showToast(ToastPayload(
-                message: "Sending to \(targetLabel) in 5s…",
-                isPendingOutbox: true,
-                undoActionId: action.id
-            ))
-        } else {
+        ) else {
             sendingThreadIds.remove(thread.id)
-            if clearComposerDraft && openThreadId == thread.id && draftText.isEmpty {
-                draftText = trimmed
+            if composed == nil { returnReplyText(trimmed, threadId: thread.id, replyAll: replyAll) }
+            showToast(ToastPayload(message: "Couldn't queue the message", isError: true))
+            return false
+        }
+        pendingSends.append(PendingSend(
+            actionId: action.id,
+            targetLabel: targetLabel,
+            threadId: thread.id,
+            restore: { [weak self] in
+                if let composed {
+                    self?.returnComposeDraft(composed)
+                    self?.openCompose()
+                } else {
+                    self?.returnReplyText(trimmed, threadId: threadSummary.id, replyAll: replyAll)
+                }
             }
-            showToast(ToastPayload(message: "Could not enqueue reply", isError: true))
+        ))
+        showToast(ToastPayload(
+            message: "Sending to \(targetLabel) in 5s…",
+            isPendingOutbox: true,
+            undoActionId: action.id
+        ))
+        return true
+    }
+
+    /// Gives unsent text back to its conversation, above anything typed there since.
+    private func returnReplyText(_ text: String, threadId: String, replyAll: Bool) {
+        func merged(with current: String) -> String {
+            current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : "\(text)\n\n\(current)"
+        }
+        if composerThreadId == threadId {
+            draftText = merged(with: draftText)
+            outlookReplyAll = replyAll
+        } else {
+            unsentDrafts[threadId] = merged(with: unsentDrafts[threadId] ?? "")
+        }
+    }
+
+    private func finishPendingSend(actionId: String, threadId: String?) {
+        pendingSends.removeAll { $0.actionId == actionId }
+        if let threadId { sendingThreadIds.remove(threadId) }
+    }
+
+    private func cancelSend(_ send: PendingSend) async {
+        showKeyHUD("Z", "Undo")
+        guard await outboxEngine.cancel(actionId: send.actionId) else {
+            showToast(ToastPayload(message: send.isOutlookChange
+                ? "Too late to undo — Outlook is already changing it"
+                : "Too late to undo — already sending to \(send.targetLabel)"))
+            return
+        }
+        finishPendingSend(actionId: send.actionId, threadId: send.threadId)
+        send.restore()
+        showToast(ToastPayload(message: send.isOutlookChange
+            ? "Cancelled — email kept in Outlook"
+            : "Not sent. Your message to \(send.targetLabel) is back as a draft"))
+    }
+
+    /// The toast's own Undo button reverses what that toast describes.
+    public func undoFromToast(_ toast: ToastPayload) async {
+        guard let actionId = toast.undoActionId else {
+            await undoLastTriage()
+            return
+        }
+        if let send = pendingSends.first(where: { $0.actionId == actionId }) {
+            await cancelSend(send)
         }
     }
 
@@ -2379,36 +2490,16 @@ public final class WorkspaceController {
     }
 
     public func undoLastAction() async {
-        // 1. Prioritize cancelling the latest in-flight 5-second Outbox send (survives toast overwrites & restores draft!)
-        if let pending = pendingOutboxUndoStack.popLast() {
-            let cancelled = await outboxEngine.cancel(actionId: pending.actionId)
-            if cancelled {
-                sendingThreadIds.remove(pending.threadId)
-                showKeyHUD("Z", "Undo")
-                if pending.restorePendingRemoval {
-                    pendingRemovedThreadIds.remove(pending.threadId)
-                    applyLocalFilter()
-                    showToast(ToastPayload(message: "Cancelled — email kept in Outlook"))
-                } else if pending.restoreComposerDraft {
-                    if openThreadId == pending.threadId && draftText.isEmpty {
-                        draftText = pending.body
-                    } else {
-                        unsentDrafts[pending.threadId] = pending.body
-                    }
-                    showToast(ToastPayload(message: "Cancelled before sending · draft restored"))
-                } else {
-                    showToast(ToastPayload(message: "Cancelled before sending"))
-                }
-                return
-            } else {
-                // Outbox grace timer already elapsed and HTTP dispatch is in flight;
-                // keep `sendingThreadIds` locked until `onResult` completes and NEVER silently undo an older triage action.
-                showToast(ToastPayload(message: "Already dispatched"))
-                return
-            }
+        // A queued send can't be taken back later, so it comes before triage, whichever toast is showing.
+        if let send = pendingSends.last {
+            await cancelSend(send)
+            return
         }
+        await undoLastTriage()
+    }
 
-        // 2. Otherwise pop from persistent 20-item Undo Stack (works even after toast fades!)
+    /// Pops the persistent 20-item undo stack (works even after the toast fades).
+    private func undoLastTriage() async {
         guard let entry = undoStack.popLast() else { return }
         showKeyHUD("Z", "Undo")
 
