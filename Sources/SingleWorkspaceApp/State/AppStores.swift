@@ -389,10 +389,6 @@ public final class WorkspaceController {
             loadInitialFluidUIConfig()
             try? await database.purgeLegacyDemoData()
             NotificationBridge.shared.configureIfBundled()
-            NotificationBridge.shared.onOpenThread = { [weak self] threadId in
-                guard let self, !self.isOAuthModalVisible else { return }
-                self.jumpToThread(id: threadId)
-            }
         }
         await restoreDraftsFromDisk()
         discoveredMCPServers = await m365MCP.discoveredLocalServers()
@@ -400,6 +396,11 @@ public final class WorkspaceController {
         m365Auth = await m365MCP.authStatus()
         mcpServerURLInput = m365Auth.configuredURL
         await reloadAll()
+        if !inMemoryMode {
+            NotificationBridge.shared.onAction = { [weak self] action, threadId in
+                Task { await self?.handleNotification(action, threadId: threadId) }
+            }
+        }
 
         refreshTelemetry()
         startAdaptiveBackgroundSync()
@@ -1997,7 +1998,8 @@ public final class WorkspaceController {
         if destination == .inbox || isSplitChannelDestination {
             if let nextRow = ordered[safe: selectedRowIndex] ?? ordered.first {
                 selectedThreadId = nextRow.id
-                await openThread(id: nextRow.id)
+                // Done from a notification moves on too, but nobody has seen the next message yet.
+                await openThread(id: nextRow.id, markingRead: inMemoryMode || NSApp.isActive)
             } else {
                 selectedThreadId = nil
                 closeThread()
@@ -2452,6 +2454,9 @@ public final class WorkspaceController {
                             self.returnReplyText(trimmed, threadId: threadSummary.id, replyAll: replyAll)
                         }
                         self.showToast(ToastPayload(message: "Not sent: \(result.message)", isError: true))
+                        NotificationBridge.shared.postNotSent(
+                            to: targetLabel, reason: result.message, text: trimmed, threadId: threadSummary.id
+                        )
                     }
                 }
             }
@@ -2491,6 +2496,7 @@ public final class WorkspaceController {
 
     private func finishPendingSend(actionId: String) {
         guard let index = pendingSends.firstIndex(where: { $0.actionId == actionId }) else { return }
+        NotificationBridge.shared.removeSending(actionId: actionId)
         switch pendingSends.remove(at: index).content {
         case .reply(let threadId, _, _):
             sendingThreadIds.remove(threadId)
@@ -2528,6 +2534,63 @@ public final class WorkspaceController {
         showToast(ToastPayload(message: send.isOutlookChange
             ? "Cancelled — email kept in Outlook"
             : "Not sent. Your message to \(send.targetLabel) is back as a draft"))
+    }
+
+    func undoSend(actionId: String) async {
+        guard let send = pendingSends.first(where: { $0.actionId == actionId }) else {
+            showToast(ToastPayload(message: "Too late to undo"))
+            return
+        }
+        await cancelSend(send)
+    }
+
+    /// Goes through the same undo window as any other reply. Text that can't be sent is kept as a draft.
+    func replyFromNotification(_ text: String, threadId: String) async {
+        guard let thread = try? await database.fetchThreadDetail(id: threadId) else {
+            NotificationBridge.shared.postNotSent(
+                to: "this conversation", reason: "It's no longer in Copycat", text: text, threadId: threadId
+            )
+            return
+        }
+        let recipient = thread.summary.channelOrWorkspace ?? thread.summary.senderName
+
+        if thread.summary.source == .teams || thread.summary.source == .outlook {
+            // The reply may have launched Copycat, so the stored sign-in may still be loading.
+            await m365MCP.restoreStoredSession()
+            for _ in 0..<50 {
+                if await m365MCP.isSignedIn() { break }
+                if inMemoryMode { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard await m365MCP.isSignedIn(), thread.summary.externalId?.isEmpty == false else {
+                returnReplyText(text, threadId: threadId, replyAll: false)
+                let reason = "Sign in to Microsoft 365 in Connections to send"
+                showToast(ToastPayload(message: "Not sent: \(reason)", isError: true))
+                NotificationBridge.shared.postNotSent(to: recipient, reason: reason, text: text, threadId: threadId)
+                return
+            }
+        }
+
+        guard !isSending(threadId: threadId) else {
+            returnReplyText(text, threadId: threadId, replyAll: false)
+            NotificationBridge.shared.postNotSent(
+                to: recipient, reason: "Your last message there is still being sent", text: text, threadId: threadId
+            )
+            return
+        }
+        if await enqueueHumanReply(thread: thread, text: text, replyAll: false, clearComposerDraft: false) {
+            let queued = pendingSends.last {
+                if case .reply(threadId, _, _) = $0.content { return true }
+                return false
+            }
+            if let queued {
+                NotificationBridge.shared.postSending(to: recipient, threadId: threadId, actionId: queued.actionId)
+            }
+        } else {
+            NotificationBridge.shared.postNotSent(
+                to: recipient, reason: "The message couldn't be queued", text: text, threadId: threadId
+            )
+        }
     }
 
     /// The toast's own Undo button reverses what that toast describes.
