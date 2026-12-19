@@ -18,6 +18,20 @@ struct MenuBarPopoverView: View {
         )
     }
 
+    private var nothingConnected: Bool {
+        !controller.m365Auth.signedIn && !controller.orcaRuntimeConnected
+    }
+
+    private var emptyStateDetail: String {
+        if nothingConnected { return "Connect Teams, Outlook or Orca in Copycat." }
+        if controller.activeOrcaAttentionCount > 0 {
+            return controller.activeOrcaAttentionCount == 1
+                ? "1 agent active in background."
+                : "\(controller.activeOrcaAttentionCount) agents active in background."
+        }
+        return "Everything awaiting your reply is clear."
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Header
@@ -91,12 +105,10 @@ struct MenuBarPopoverView: View {
             // Top Needs-Reply Queue
             if topUrgentRows.isEmpty {
                 VStack(spacing: 6) {
-                    Text("Inbox Zero")
+                    Text(nothingConnected ? "Nothing connected yet" : "Inbox Zero")
                         .font(DreamFont.sans(13.5, weight: .semibold))
                         .foregroundStyle(p.text)
-                    Text(controller.activeOrcaAttentionCount > 0
-                         ? (controller.activeOrcaAttentionCount == 1 ? "1 agent active in background." : "\(controller.activeOrcaAttentionCount) agents active in background.")
-                         : "Everything awaiting your reply is clear.")
+                    Text(emptyStateDetail)
                         .font(DreamFont.sans(11.5))
                         .foregroundStyle(p.faint)
                         .multilineTextAlignment(.center)

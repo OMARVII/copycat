@@ -103,7 +103,12 @@ public final class WorkspaceController {
     public var destination: SidebarDestination = .inbox
     public var inboxGroupingMode: InboxGroupingMode = .bySource
     public var sidebarCollapsed: Bool = false
-    public var themeMode: ThemeMode = .light
+    public var themeMode: ThemeMode = .light {
+        didSet {
+            if !inMemoryMode { UserDefaults.standard.set(themeMode.rawValue, forKey: Self.themeModeKey) }
+        }
+    }
+    private static let themeModeKey = "sw.themeMode"
     public var showOnboarding: Bool = false
     public var showShortcutsOverlay: Bool = false
 
@@ -326,6 +331,9 @@ public final class WorkspaceController {
 
     public init(inMemory: Bool = false) {
         self.inMemoryMode = inMemory
+        if !inMemory, let saved = UserDefaults.standard.string(forKey: Self.themeModeKey).flatMap(ThemeMode.init) {
+            themeMode = saved
+        }
         let db: LocalDatabase
         if inMemory {
             db = try! LocalDatabase(path: ":memory:")
