@@ -67,12 +67,17 @@ struct ThreadDetailView: View {
                 .frame(height: 20)
                 .allowsHitTesting(false)
 
-                replyComposer
-                    .frame(maxWidth: 720)
-                    .padding(.horizontal, embeddedInSplit ? 26 : 44)
-                    .padding(.bottom, 14)
-                    .frame(maxWidth: .infinity)
-                    .background(p.appBg)
+                VStack(spacing: 0) {
+                    if !isAgentThread {
+                        ReplyDraftRow(controller: controller, thread: thread)
+                    }
+                    replyComposer
+                }
+                .frame(maxWidth: 720)
+                .padding(.horizontal, embeddedInSplit ? 26 : 44)
+                .padding(.bottom, 14)
+                .frame(maxWidth: .infinity)
+                .background(p.appBg)
             }
         }
         .onChange(of: controller.focusComposerToken) { _, _ in

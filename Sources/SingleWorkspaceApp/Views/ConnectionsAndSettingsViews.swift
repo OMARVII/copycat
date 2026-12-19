@@ -494,6 +494,29 @@ struct SettingsView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(p.line, lineWidth: 1))
 
+                    if controller.replyDrafter.isAvailable || LocalWriter.isAvailable {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Reply drafts")
+                                    .font(DreamFont.sans(13.5, weight: .medium))
+                                    .foregroundStyle(p.text)
+                                Text("Pick Yes, No, Later or Thanks and Apple's on-device model writes it out. Messages stay on this Mac, and you always press Send yourself.")
+                                    .font(DreamFont.sans(12))
+                                    .foregroundStyle(p.dim)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Toggle("Reply drafts", isOn: Bindable(controller.replyDrafter).isEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                        .padding(14)
+                        .background(p.appBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+                    }
+
                     // Triage rules
                     VStack(alignment: .leading, spacing: 10) {
                         Text("TRIAGE RULES")

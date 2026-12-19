@@ -295,6 +295,7 @@ public final class WorkspaceController {
     public var memoryFootprintMB: Double = 0
     public var dbStats: DatabaseStats = DatabaseStats(totalThreads: 0, ftsIndexedThreads: 0, dbFileBytes: 0, walFileBytes: 0)
     public var isWindowOccluded: Bool = false
+    let replyDrafter = ReplyDrafter()
 
     // Bounded in-memory LRU cache (max 40 ThreadDetails) for <0.5ms instant switching
     private var detailCache: [String: ThreadDetail] = [:]
