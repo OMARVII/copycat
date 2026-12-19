@@ -223,6 +223,29 @@ public enum M365MCPError: Error, LocalizedError, Sendable {
     }
 }
 
+/// What one sync fetched from Teams or Outlook.
+public struct M365SourceSync: Sendable {
+    public var threads: [ThreadDetail]
+    public var outcome: SourceSyncOutcome
+
+    public init(threads: [ThreadDetail], outcome: SourceSyncOutcome) {
+        self.threads = threads
+        self.outcome = outcome
+    }
+}
+
+public struct M365SyncResult: Sendable {
+    public let profile: M365UserProfile
+    public let teams: M365SourceSync
+    public let outlook: M365SourceSync
+
+    public init(profile: M365UserProfile, teams: M365SourceSync, outlook: M365SourceSync) {
+        self.profile = profile
+        self.teams = teams
+        self.outlook = outlook
+    }
+}
+
 /// Pure native Swift 6.3 OAuth 2.1 PKCE + Streamable HTTP MCP client for Microsoft Teams & Outlook.
 /// Works with ANY standards-compliant MCP server exposing Microsoft Graph tools (via RFC 9728 / RFC 8414 discovery
 /// and dynamic `tools/list` routing). Zero Node sidecars, zero idle sockets, Keychain-stored tokens.
@@ -669,23 +692,38 @@ public actor M365MCPClient {
         return profile
     }
 
-    public func syncTeamsAndOutlook(chatLimit: Int = 18, mailLimit: Int = 25) async throws -> (
-        profile: M365UserProfile,
-        teamsThreads: [ThreadDetail],
-        outlookThreads: [ThreadDetail],
-        hadPartialTeamsError: Bool
-    ) {
+    /// Teams and Outlook succeed or fail on their own. Throws only when the account itself can't be reached.
+    public func syncTeamsAndOutlook(chatLimit: Int = 18, mailLimit: Int = 25) async throws -> M365SyncResult {
         let profile = try await fetchMyProfile()
-        async let chatsTask = syncTeamsChats(profile: profile, limit: chatLimit)
+        async let teamsTask = syncTeams(profile: profile, chatLimit: chatLimit)
+        async let outlookTask = syncOutlook(profile: profile, limit: mailLimit)
+        let (teams, outlook) = await (teamsTask, outlookTask)
+        if !isSignedIn() { throw M365MCPError.notSignedIn }
+        return M365SyncResult(profile: profile, teams: teams, outlook: outlook)
+    }
+
+    private func syncTeams(profile: M365UserProfile, chatLimit: Int) async -> M365SourceSync {
         async let channelsTask = syncSubscribedTeamsChannels(profile: profile)
-        async let mailTask = syncOutlookMail(profile: profile, limit: mailLimit)
-        let (chatsResult, channelsResult, mail) = try await (chatsTask, channelsTask, mailTask)
-        return (
-            profile,
-            chatsResult.threads + channelsResult.threads,
-            mail,
-            chatsResult.hadPartialError || channelsResult.hadPartialError
-        )
+        do {
+            let chats = try await syncTeamsChats(profile: profile, limit: chatLimit)
+            let channels = await channelsTask
+            return M365SourceSync(
+                threads: chats.threads + channels.threads,
+                outcome: chats.hadPartialError || channels.hadPartialError
+                    ? .incomplete("some conversations couldn't be loaded")
+                    : .updated
+            )
+        } catch {
+            return M365SourceSync(threads: await channelsTask.threads, outcome: .failed(error.localizedDescription))
+        }
+    }
+
+    private func syncOutlook(profile: M365UserProfile, limit: Int) async -> M365SourceSync {
+        do {
+            return M365SourceSync(threads: try await syncOutlookMail(profile: profile, limit: limit), outcome: .updated)
+        } catch {
+            return M365SourceSync(threads: [], outcome: .failed(error.localizedDescription))
+        }
     }
 
     // MARK: - Teams Channels Discovery & Subscription
@@ -755,6 +793,8 @@ public actor M365MCPClient {
     }
 
     private func syncSubscribedTeamsChannels(profile: M365UserProfile) async -> (threads: [ThreadDetail], hadPartialError: Bool) {
+        // Some servers offer chats and mail only. That is not a failure.
+        guard offersTool("graphs__list_teams") else { return ([], false) }
         let allChannels: [TeamsChannelDescriptor]
         let listHadPartialError: Bool
         do {
@@ -775,7 +815,9 @@ public actor M365MCPClient {
             // Smart default on first connect: auto-subscribe up to 4 top channels (preferring non-General active topic channels first)
             let nonGeneral = allChannels.filter { $0.displayName.lowercased() != "general" }
             let chosen = Array((nonGeneral + allChannels.filter { $0.displayName.lowercased() == "general" }).prefix(4))
-            UserDefaults.standard.set(chosen.map(\.id), forKey: Self.subscribedChannelsKey)
+            if !listHadPartialError {
+                UserDefaults.standard.set(chosen.map(\.id), forKey: Self.subscribedChannelsKey)
+            }
             targetChannels = chosen
         }
         guard !targetChannels.isEmpty else { return ([], listHadPartialError) }
@@ -809,6 +851,12 @@ public actor M365MCPClient {
             }
         }
         return (results.sorted { $0.summary.updatedAt > $1.summary.updatedAt }, hadError)
+    }
+
+    private func offersTool(_ op: String) -> Bool {
+        guard case .direct(let map) = toolStrategy else { return true }
+        let shortOp = op.replacingOccurrences(of: "graphs__", with: "")
+        return map[op] != nil || map["microsoft_365__\(op)"] != nil || map[shortOp] != nil
     }
 
     private func fetchChannelsForTeam(teamId: String, teamName: String) async -> (channels: [TeamsChannelDescriptor], failed: Bool) {

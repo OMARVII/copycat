@@ -170,6 +170,7 @@ public final class WorkspaceController {
     public var activeWorktreeDiff: OrcaWorktreeDiffSnapshot? = nil
     public var selectedDiffFilePath: String? = nil
     public var isLoadingWorktreeDiff: Bool = false
+    public private(set) var syncOutcomes: [SourceKind: SourceSyncOutcome] = [:]
     public var sendingThreadIds: Set<String> = []
 
     public func isSending(threadId: String) -> Bool {
@@ -2438,6 +2439,7 @@ public final class WorkspaceController {
     public func syncOrcaLive(silent: Bool = false) async {
         let snapshot = await orcaBridge.discoverLiveSnapshot()
         orcaRuntimeConnected = snapshot.runtimeRunning
+        syncOutcomes[.orca] = snapshot.runtimeRunning ? .updated : (snapshot.cliAvailable ? .notRunning : .notConnected)
 
         if snapshot.projects != orcaProjects {
             orcaProjects = snapshot.projects
@@ -2952,83 +2954,107 @@ public final class WorkspaceController {
         await reloadAll()
     }
 
-    public func syncM365(silent: Bool = false) async {
+    @discardableResult
+    public func syncM365(silent: Bool = false) async -> [SourceKind: SourceSyncOutcome] {
         guard await m365MCP.isSignedIn() else {
             m365Auth = await m365MCP.authStatus()
-            return
+            // Messages from an account that is no longer signed in are out of date, and the user should know.
+            let expired = SourceSyncOutcome.failed("you're signed out. Sign in again in Connections")
+            for source in [SourceKind.teams, .outlook] {
+                syncOutcomes[source] = allWorkRows.contains { $0.source == source } ? expired : .notConnected
+            }
+            return syncOutcomes
         }
 
         isSyncing = true
         do {
             let result = try await m365MCP.syncTeamsAndOutlook(chatLimit: 18, mailLimit: 25)
             m365Auth = await m365MCP.authStatus()
-
-            let rules = (try? await database.fetchTriageRules()) ?? []
-            let fRules = (try? await database.fetchFolderRules()) ?? []
-            let teamsProcessed = applyFolderRules(fRules, to: applyRules(rules, to: result.teamsThreads))
-            let outlookProcessed = applyFolderRules(fRules, to: applyRules(rules, to: result.outlookThreads))
-
-            try? await database.upsertThreads(
-                teamsProcessed,
-                preserveUserBucket: true,
-                pruneSource: result.hadPartialTeamsError ? nil : .teams
-            )
-            try? await database.upsertThreads(outlookProcessed, preserveUserBucket: true, pruneSource: .outlook)
-            invalidateDetailCache()
-
-            let now = Date()
-            lastSyncedAt = now
+            await apply(result)
             subscribedChannelIds = await m365MCP.subscribedChannelIds()
             upcomingEvents = await m365MCP.fetchTodayEvents()
-            let teamsUnit = teamsProcessed.count == 1 ? "conversation" : "chats & channels"
-            let mailUnit = outlookProcessed.count == 1 ? "recent email" : "recent emails"
-            await connectorRegistry.updateHealth(ConnectorHealth(
-                source: .teams,
-                enabled: true,
-                state: .live,
-                subtitle: "\(result.profile.email) · \(teamsProcessed.count) \(teamsUnit)",
-                lastSyncedAt: now,
-                itemCount: teamsProcessed.count
-            ))
-            await connectorRegistry.updateHealth(ConnectorHealth(
-                source: .outlook,
-                enabled: true,
-                state: .live,
-                subtitle: "\(result.profile.email) · \(outlookProcessed.count) \(mailUnit)",
-                lastSyncedAt: now,
-                itemCount: outlookProcessed.count
-            ))
-
             isSyncing = false
-            await reloadAll()
             if !silent {
-                let tWord = teamsProcessed.count == 1 ? "Teams conversation" : "Teams conversations"
-                let eWord = outlookProcessed.count == 1 ? "email" : "emails"
-                showToast(ToastPayload(message: "Synced \(teamsProcessed.count) \(tWord) & \(outlookProcessed.count) \(eWord)"))
+                let report = SyncReport([.teams: result.teams.outcome, .outlook: result.outlook.outcome])
+                let chats = result.teams.threads.count, emails = result.outlook.threads.count
+                showToast(ToastPayload(
+                    message: report.hasProblem
+                        ? report.message
+                        : "Synced \(chats) Teams \(chats == 1 ? "conversation" : "conversations") & \(emails) \(emails == 1 ? "email" : "emails")",
+                    isError: report.hasProblem
+                ))
             }
         } catch {
             isSyncing = false
             m365Auth = await m365MCP.authStatus()
-            await connectorRegistry.updateHealth(ConnectorHealth(
-                source: .teams, enabled: false, state: .stale, subtitle: error.localizedDescription
-            ))
-            await connectorRegistry.updateHealth(ConnectorHealth(
-                source: .outlook, enabled: false, state: .stale, subtitle: error.localizedDescription
-            ))
+            for source in [SourceKind.teams, .outlook] {
+                syncOutcomes[source] = .failed(error.localizedDescription)
+                await connectorRegistry.updateHealth(ConnectorHealth(
+                    source: source, enabled: false, state: .stale, subtitle: error.localizedDescription
+                ))
+            }
             await reloadAll()
             if !silent {
                 showToast(ToastPayload(message: error.localizedDescription, isError: true))
             }
         }
+        return syncOutcomes
+    }
+
+    /// Stores what was fetched. Threads are pruned only after a complete fetch, because a thread
+    /// missing from an incomplete one may still exist.
+    func apply(_ result: M365SyncResult) async {
+        let rules = (try? await database.fetchTriageRules()) ?? []
+        let folderRules = (try? await database.fetchFolderRules()) ?? []
+        let now = Date()
+
+        for (source, fetched, one, many) in [
+            (SourceKind.teams, result.teams, "conversation", "chats & channels"),
+            (SourceKind.outlook, result.outlook, "recent email", "recent emails")
+        ] {
+            let threads = applyFolderRules(folderRules, to: applyRules(rules, to: fetched.threads))
+            let isComplete = fetched.outcome == .updated
+            try? await database.upsertThreads(threads, preserveUserBucket: true, pruneSource: isComplete ? source : nil)
+            syncOutcomes[source] = fetched.outcome
+
+            let subtitle: String
+            switch fetched.outcome {
+            case .incomplete(let reason), .failed(let reason): subtitle = reason
+            default: subtitle = "\(result.profile.email) · \(threads.count) \(threads.count == 1 ? one : many)"
+            }
+            await connectorRegistry.updateHealth(ConnectorHealth(
+                source: source,
+                enabled: true,
+                state: isComplete ? .live : .stale,
+                subtitle: subtitle,
+                lastSyncedAt: isComplete ? now : nil,
+                itemCount: threads.count
+            ))
+            if isComplete { lastSyncedAt = now }
+        }
+        invalidateDetailCache()
+        await reloadAll()
     }
 
     public func syncAllNow() async {
         isSyncing = true
-        async let o: Void = syncOrcaLive(silent: true)
-        async let m: Void = syncM365(silent: true)
-        _ = await (o, m)
+        async let orca = syncOrcaLive(silent: true)
+        async let m365 = syncM365(silent: true)
+        _ = await (orca, m365)
         isSyncing = false
-        showToast(ToastPayload(message: "Workspace synced"))
+        let report = SyncReport(syncOutcomes)
+        showToast(ToastPayload(message: report.message, isError: report.hasProblem))
+    }
+
+    public var syncHasProblem: Bool { SyncReport(syncOutcomes).hasProblem }
+
+    /// Tooltip for the sync buttons. A problem comes before the time of the last success.
+    public var syncStatusHelp: String {
+        let report = SyncReport(syncOutcomes)
+        if report.hasProblem { return "\(report.message) (⌘⇧R to try again)" }
+        guard let lastSyncedAt else { return "Sync workspace (⌘⇧R)" }
+        let age = RelativeTimeFormatter.shortAge(from: lastSyncedAt)
+        return age == "now" ? "Last synced just now (⌘⇧R)" : "Last synced \(age) ago (⌘⇧R)"
     }
 
     private func applyRules(_ rules: [TriageRule], to threads: [ThreadDetail]) -> [ThreadDetail] {
