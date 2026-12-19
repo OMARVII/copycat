@@ -39,8 +39,8 @@ public enum UndoEntry: Sendable {
 }
 
 /// The contents of the New Message window. Held by the controller so closing the window never discards it.
-public struct ComposeDraft: Equatable, Sendable {
-    public enum Channel: String, CaseIterable, Identifiable, Sendable {
+public struct ComposeDraft: Codable, Equatable, Sendable {
+    public enum Channel: String, Codable, CaseIterable, Identifiable, Sendable {
         case outlook = "Email"
         case teams = "Teams"
         case newTeamsDM = "New DM"
@@ -48,7 +48,7 @@ public struct ComposeDraft: Equatable, Sendable {
     }
 
     /// The email being forwarded.
-    public struct Forward: Equatable, Sendable {
+    public struct Forward: Codable, Equatable, Sendable {
         public let threadId: String
         public let messageId: String
     }
@@ -67,15 +67,6 @@ public struct ComposeDraft: Equatable, Sendable {
     public var isEmpty: Bool {
         [to, cc, forward == nil ? subject : "", body].allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
-}
-
-/// A message or an Outlook change (delete, archive, move) waiting out its undo window, with what it takes to undo it.
-private struct PendingSend {
-    let actionId: String
-    let targetLabel: String
-    let threadId: String?
-    var isOutlookChange = false
-    let restore: @MainActor () -> Void
 }
 
 public struct KeyHUDPayload: Identifiable, Equatable, Sendable {
@@ -160,7 +151,7 @@ public final class WorkspaceController {
     public var snoozeTargetRow: InboxRowSummary? = nil
     public var handoffSourceThread: ThreadDetail? = nil
     public var isComposeOpen: Bool = false
-    public var composeDraft = ComposeDraft()
+    public var composeDraft = ComposeDraft() { didSet { scheduleDraftSave() } }
     public var isNewAgentModalOpen: Bool = false
     public var collapsedInboxSections: Set<String> = []
 
@@ -184,12 +175,12 @@ public final class WorkspaceController {
     public var activeThread: ThreadDetail? = nil
     public var activeThreadAttachments: [MailAttachmentSummary] = []
     public var isHydratingThread: Bool = false
-    public var draftText: String = ""
+    public var draftText: String = "" { didSet { scheduleDraftSave() } }
     public var outlookReplyAll: Bool = false
     public var composerExpanded: Bool = false
     public var focusComposerToken: Int = 0
     public var escapeInlineEditToken: Int = 0
-    public var agentReplyText: String = ""
+    public var agentReplyText: String = "" { didSet { scheduleDraftSave() } }
     public enum AgentDetailTab: String, CaseIterable, Identifiable, Sendable {
         case chat
         case diff
@@ -274,7 +265,7 @@ public final class WorkspaceController {
     public var collapsedProjectNames: Set<String> = []
     public var selectedOrcaSessionId: String? = nil
     public var unifiedReplyTargetId: String? = nil
-    public var unifiedComposerText: String = ""
+    public var unifiedComposerText: String = "" { didSet { scheduleDraftSave() } }
 
     /// Canonical visible reply target for `Agents -> Unified Flow` so the UI "To" pill, Send button,
     /// `⌘↵` keyboard send, and triage shortcuts NEVER disagree or target a filtered-out hidden agent.
@@ -334,12 +325,17 @@ public final class WorkspaceController {
     private let maxCachedThreads = 40
 
     // Per-thread unsent reply drafts & persistent 20-entry triage undo stack
-    private var unsentDrafts: [String: String] = [:]
+    private var unsentDrafts: [String: String] = [:] { didSet { scheduleDraftSave() } }
     /// The conversation whose text the composer holds. Nil while the next one is still loading.
     private var composerThreadId: String? = nil
     private var undoStack: [UndoEntry] = []
-    private var pendingSends: [PendingSend] = []
+    /// Messages in their undo window or on their way, newest last.
+    private var pendingSends: [UnsentDrafts.InFlight] = []
     private var heldComposeDrafts: [ComposeDraft] = []
+    private var didRestoreDrafts = false
+    private var draftSaveTask: Task<Void, Never>?
+    private var draftRevision = 0
+    private var failedSendCount = 0
     private var knownNotifiedRowStamps: [String: Double] = [:]
     private var didSeedNotificationBaseline: Bool = false
     private var didBootstrap: Bool = false
@@ -360,10 +356,16 @@ public final class WorkspaceController {
         return "You"
     }
 
-    public init(inMemory: Bool = false) {
+    public convenience init(inMemory: Bool = false) {
+        self.init(inMemory: inMemory, database: nil, undoWindowSeconds: 5.0)
+    }
+
+    init(inMemory: Bool, database: LocalDatabase?, undoWindowSeconds: Double) {
         self.inMemoryMode = inMemory
         let db: LocalDatabase
-        if inMemory {
+        if let database {
+            db = database
+        } else if inMemory {
             db = try! LocalDatabase(path: ":memory:")
         } else {
             db = (try? LocalDatabase()) ?? (try! LocalDatabase(path: ":memory:"))
@@ -372,7 +374,7 @@ public final class WorkspaceController {
         self.orcaBridge = OrcaBridge()
         self.m365MCP = M365MCPClient(autoDiscoverLocalMCP: !inMemory)
         self.connectorRegistry = ConnectorRegistry(database: db)
-        self.outboxEngine = OutboxEngine(database: db, graceIntervalSeconds: 5.0)
+        self.outboxEngine = OutboxEngine(database: db, graceIntervalSeconds: undoWindowSeconds)
     }
 
     public func bootstrap() async {
@@ -392,6 +394,7 @@ public final class WorkspaceController {
                 self.jumpToThread(id: threadId)
             }
         }
+        await restoreDraftsFromDisk()
         discoveredMCPServers = await m365MCP.discoveredLocalServers()
         subscribedChannelIds = await m365MCP.subscribedChannelIds()
         m365Auth = await m365MCP.authStatus()
@@ -1052,7 +1055,10 @@ public final class WorkspaceController {
         let latestReply = agentThread.messages.last(where: { !$0.isFromUser })?.body
             ?? agentThread.summary.preview
         let branchNote = agentThread.summary.branchName.map { " (branch `\($0)`)" } ?? ""
-        let draft = "Update\(branchNote): \(OrcaBridge.cleanPreviewText(latestReply, maxLength: 360))"
+        let update = "Update\(branchNote): \(OrcaBridge.cleanPreviewText(latestReply, maxLength: 360))"
+        // Add to a reply already being written there instead of replacing it.
+        let existing = unsentDrafts[linkedId] ?? ""
+        let draft = existing.contains(update) ? existing : (existing.isEmpty ? update : "\(existing)\n\n\(update)")
         unsentDrafts[linkedId] = draft
         jumpToThread(id: linkedId)
         Task {
@@ -1239,11 +1245,12 @@ public final class WorkspaceController {
             onResult: { [weak self] action, result in
                 await MainActor.run {
                     guard let self else { return }
-                    self.pendingSends.removeAll { $0.actionId == action.id }
+                    self.finishPendingSend(actionId: action.id)
                     if result.delivered {
                         self.showToast(ToastPayload(message: result.message))
                         Task { await self.syncM365(silent: true) }
                     } else {
+                        self.failedSendCount += 1
                         self.returnComposeDraft(draft)
                         self.showToast(ToastPayload(message: "Not sent: \(result.message). Press C to get it back", isError: true))
                     }
@@ -1253,15 +1260,8 @@ public final class WorkspaceController {
             showToast(ToastPayload(message: "Couldn't queue the message", isError: true))
             return false
         }
-        pendingSends.append(PendingSend(
-            actionId: action.id,
-            targetLabel: targetLabel,
-            threadId: nil,
-            restore: { [weak self] in
-                self?.returnComposeDraft(draft)
-                self?.openCompose()
-            }
-        ))
+        pendingSends.append(.init(actionId: action.id, targetLabel: targetLabel, content: .compose(draft)))
+        scheduleDraftSave()
         showToast(ToastPayload(message: countdown, isPendingOutbox: true, undoActionId: action.id))
         return true
     }
@@ -1582,6 +1582,130 @@ public final class WorkspaceController {
             selectedRowIndex = 0
             selectedThreadId = nil
         }
+    }
+
+    // MARK: - Drafts That Survive Quitting
+
+    private var currentDrafts: UnsentDrafts {
+        var replies = unsentDrafts
+        if let open = activeThread, open.id == composerThreadId {
+            let text = open.summary.source == .orca ? agentReplyText : draftText
+            replies[open.id] = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        }
+        return UnsentDrafts(
+            replies: replies,
+            unifiedComposer: unifiedComposerText,
+            compose: ([composeDraft] + heldComposeDrafts.reversed()).filter { !$0.isEmpty },
+            inFlight: pendingSends
+        )
+    }
+
+    /// Saves shortly after the user stops typing.
+    private func scheduleDraftSave() {
+        guard didRestoreDrafts else { return }
+        draftSaveTask?.cancel()
+        draftSaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.saveDraftsNow()
+        }
+    }
+
+    func saveDraftsNow() async {
+        // Saving before the stored drafts are loaded would erase them.
+        guard didRestoreDrafts,
+              let data = try? JSONEncoder().encode(currentDrafts),
+              let json = String(data: data, encoding: .utf8) else { return }
+        draftRevision += 1
+        try? await database.saveUnsentDrafts(json: json, revision: draftRevision)
+    }
+
+    func restoreDraftsFromDisk() async {
+        guard !didRestoreDrafts else { return }
+        let saved = await database.loadUnsentDrafts()
+            .flatMap { try? JSONDecoder().decode(UnsentDrafts.self, from: Data($0.utf8)) } ?? UnsentDrafts()
+
+        var notSent: [String] = []
+        var unconfirmed: [String] = []
+        var returned: [UnsentDrafts.InFlight] = []
+        for message in saved.inFlight {
+            if message.isOutlookChange {
+                // There is no text to give back, and the email is still in the list.
+                try? await database.updateOutboxStatus(id: message.actionId, status: .failed)
+                continue
+            }
+            switch await database.outboxStatus(id: message.actionId) {
+            case .dispatched, .cancelled:
+                continue
+            case .sending:
+                unconfirmed.append(message.targetLabel)
+            case .pendingGrace, .failed, nil:
+                notSent.append(message.targetLabel)
+            }
+            try? await database.updateOutboxStatus(id: message.actionId, status: .failed)
+            returned.append(message)
+        }
+
+        unsentDrafts.merge(saved.replies) { current, _ in current }
+        if unifiedComposerText.isEmpty { unifiedComposerText = saved.unifiedComposer }
+        saved.compose.first.map(returnComposeDraft)
+        saved.compose.dropFirst().reversed().forEach(returnComposeDraft)
+        returned.forEach { returnToDrafts($0.content) }
+        didRestoreDrafts = true
+        await saveDraftsNow()
+
+        if let target = unconfirmed.first {
+            showToast(ToastPayload(
+                message: "Copycat closed while sending to \(target). Check if it arrived. Your text is back as a draft",
+                isError: true
+            ))
+        } else if let target = notSent.first {
+            showToast(ToastPayload(
+                message: notSent.count == 1
+                    ? "Your message to \(target) wasn't sent. It's back as a draft"
+                    : "\(notSent.count) messages weren't sent. They're back as drafts",
+                isError: true
+            ))
+        }
+    }
+
+    var hasMessagesInFlight: Bool { !pendingSends.isEmpty || !sendingThreadIds.isEmpty }
+
+    /// Settles every unsent message before the app quits. Returns false if it should stay open.
+    func prepareToQuit(
+        deliveryTimeout: TimeInterval = 20,
+        ask: @MainActor ([String]) async -> QuitChoice
+    ) async -> Bool {
+        let failuresBefore = failedSendCount
+        let outlookChanges = Set(pendingSends.filter(\.isOutlookChange).map(\.actionId))
+        let queued = await outboxEngine.pauseAll()
+        let waiting = queued.filter { !outlookChanges.contains($0.id) }
+        if !waiting.isEmpty {
+            switch await ask(waiting.map(\.targetLabel)) {
+            case .stay:
+                await outboxEngine.resumeAll()
+                return false
+            case .keepAsDrafts:
+                for action in waiting {
+                    guard let send = pendingSends.first(where: { $0.actionId == action.id }),
+                          await outboxEngine.cancel(actionId: action.id) else { continue }
+                    finishPendingSend(actionId: action.id)
+                    returnToDrafts(send.content)
+                }
+            case .sendNow:
+                for action in waiting { await outboxEngine.sendNow(actionId: action.id) }
+            }
+        }
+        // Deleting or archiving an email needs no answer. The user already asked for it.
+        for action in queued where outlookChanges.contains(action.id) { await outboxEngine.sendNow(actionId: action.id) }
+
+        // A delivery that had already begun gets time to finish. If it doesn't, the next launch says so.
+        let deadline = Date().addingTimeInterval(deliveryTimeout)
+        while hasMessagesInFlight && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        await saveDraftsNow()
+        return failedSendCount == failuresBefore
     }
 
     // MARK: - Sub-Millisecond Thread Hydration + Live Working-Agent Auto-Terminal
@@ -1980,36 +2104,29 @@ public final class WorkspaceController {
             performDelivery: { _ in
                 await perform(mcp, msgId)
             },
-            onResult: { [weak self] completed, result in
+            onResult: { [weak self, database] completed, result in
+                // Before the action counts as finished, so quitting can't leave the email in the local list.
+                if result.delivered { try? await database.deleteThread(id: threadId) }
                 await MainActor.run {
                     guard let self else { return }
-                    self.finishPendingSend(actionId: completed.id, threadId: threadId)
-                    self.pendingRemovedThreadIds.remove(threadId)
+                    self.finishPendingSend(actionId: completed.id)
                     if result.delivered {
                         Task {
-                            try? await self.database.deleteThread(id: threadId)
                             self.invalidateDetailCache(id: threadId)
                             self.clearedTodayCount += 1
                             await self.reloadAll()
                             self.showToast(ToastPayload(message: result.message))
                         }
                     } else {
+                        self.failedSendCount += 1
                         self.applyLocalFilter()
                         self.showToast(ToastPayload(message: "Outlook write failed: \(result.message)", isError: true))
                     }
                 }
             }
         ) {
-            pendingSends.append(PendingSend(
-                actionId: action.id,
-                targetLabel: row.title,
-                threadId: threadId,
-                isOutlookChange: true,
-                restore: { [weak self] in
-                    self?.pendingRemovedThreadIds.remove(threadId)
-                    self?.applyLocalFilter()
-                }
-            ))
+            pendingSends.append(.init(actionId: action.id, targetLabel: row.title, content: .outlookChange(threadId: threadId)))
+            scheduleDraftSave()
             showToast(ToastPayload(
                 message: pendingToast,
                 isPendingOutbox: true,
@@ -2279,7 +2396,7 @@ public final class WorkspaceController {
             onResult: { [weak self] action, result in
                 await MainActor.run {
                     guard let self else { return }
-                    self.finishPendingSend(actionId: action.id, threadId: threadSummary.id)
+                    self.finishPendingSend(actionId: action.id)
                     if result.delivered {
                         Task {
                             let sentMsg = MessageItem(
@@ -2303,6 +2420,7 @@ public final class WorkspaceController {
                             self.showToast(ToastPayload(message: result.message))
                         }
                     } else {
+                        self.failedSendCount += 1
                         if let composed {
                             self.returnComposeDraft(composed)
                         } else {
@@ -2318,19 +2436,13 @@ public final class WorkspaceController {
             showToast(ToastPayload(message: "Couldn't queue the message", isError: true))
             return false
         }
-        pendingSends.append(PendingSend(
+        pendingSends.append(.init(
             actionId: action.id,
             targetLabel: targetLabel,
-            threadId: thread.id,
-            restore: { [weak self] in
-                if let composed {
-                    self?.returnComposeDraft(composed)
-                    self?.openCompose()
-                } else {
-                    self?.returnReplyText(trimmed, threadId: threadSummary.id, replyAll: replyAll)
-                }
-            }
+            content: composed.map { .compose($0) }
+                ?? .reply(threadId: thread.id, text: trimmed, replyAll: replyAll)
         ))
+        scheduleDraftSave()
         showToast(ToastPayload(
             message: "Sending to \(targetLabel) in 5s…",
             isPendingOutbox: true,
@@ -2352,12 +2464,32 @@ public final class WorkspaceController {
         }
     }
 
-    private func finishPendingSend(actionId: String, threadId: String?) {
-        pendingSends.removeAll { $0.actionId == actionId }
-        if let threadId { sendingThreadIds.remove(threadId) }
+    private func finishPendingSend(actionId: String) {
+        guard let index = pendingSends.firstIndex(where: { $0.actionId == actionId }) else { return }
+        switch pendingSends.remove(at: index).content {
+        case .reply(let threadId, _, _):
+            sendingThreadIds.remove(threadId)
+        case .compose(let draft):
+            if draft.channel == .teams { sendingThreadIds.remove(draft.teamsThreadId) }
+        case .outlookChange(let threadId):
+            sendingThreadIds.remove(threadId)
+            pendingRemovedThreadIds.remove(threadId)
+        }
+        scheduleDraftSave()
     }
 
-    private func cancelSend(_ send: PendingSend) async {
+    private func returnToDrafts(_ content: UnsentDrafts.InFlight.Content) {
+        switch content {
+        case .reply(let threadId, let text, let replyAll):
+            returnReplyText(text, threadId: threadId, replyAll: replyAll)
+        case .compose(let draft):
+            returnComposeDraft(draft)
+        case .outlookChange:
+            applyLocalFilter()
+        }
+    }
+
+    private func cancelSend(_ send: UnsentDrafts.InFlight) async {
         showKeyHUD("Z", "Undo")
         guard await outboxEngine.cancel(actionId: send.actionId) else {
             showToast(ToastPayload(message: send.isOutlookChange
@@ -2365,8 +2497,9 @@ public final class WorkspaceController {
                 : "Too late to undo — already sending to \(send.targetLabel)"))
             return
         }
-        finishPendingSend(actionId: send.actionId, threadId: send.threadId)
-        send.restore()
+        finishPendingSend(actionId: send.actionId)
+        returnToDrafts(send.content)
+        if case .compose = send.content { openCompose() }
         showToast(ToastPayload(message: send.isOutlookChange
             ? "Cancelled — email kept in Outlook"
             : "Not sent. Your message to \(send.targetLabel) is back as a draft"))
@@ -2450,6 +2583,7 @@ public final class WorkspaceController {
             }
             return true
         } else {
+            failedSendCount += 1
             switch origin {
             case .agentChat:
                 if openThreadId == threadId && agentReplyText.isEmpty {
@@ -3054,6 +3188,11 @@ public final class WorkspaceController {
             source: .outlook, enabled: false, state: .disconnected, subtitle: subtitle
         ))
         closeThread()
+        // Drafts quote private conversations, so they leave with the account's cached messages.
+        unsentDrafts = unsentDrafts.filter { !$0.key.hasPrefix("teams-live-") && !$0.key.hasPrefix("outlook-live-") }
+        composeDraft = ComposeDraft()
+        heldComposeDrafts = []
+        await saveDraftsNow()
         await reloadAll()
     }
 

@@ -828,6 +828,8 @@ public struct ThreadDetail: Identifiable, Equatable, Sendable {
 public struct OutboxAction: Identifiable, Equatable, Sendable {
     public enum Status: String, Codable, Sendable {
         case pendingGrace = "pending_grace"
+        /// Delivery has begun. If the app dies here, the message may or may not have arrived.
+        case sending = "sending"
         case dispatched = "dispatched"
         case cancelled = "cancelled"
         case failed = "failed"
