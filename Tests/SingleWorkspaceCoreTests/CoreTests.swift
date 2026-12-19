@@ -910,4 +910,52 @@ struct CoreTests {
         #expect(utcCal.component(.weekday, from: wake) == 2)
         #expect(utcCal.component(.hour, from: wake) == 9)
     }
+
+    @Test("Direct Outlook write support: deleteThread cleans threads, FTS & reciprocal agent links, and parseOutlookMailFolders sorts cleanly")
+    func directOutlookWriteAndFolderParser() async throws {
+        let db = try LocalDatabase(path: ":memory:")
+        let now = Date(timeIntervalSince1970: 1_760_020_000)
+        let mail = ThreadDetail(
+            summary: InboxRowSummary(
+                id: "outlook-live-del1",
+                source: .outlook,
+                scope: .work,
+                bucket: .needsYou,
+                replyState: .needsYourReply,
+                priority: .high,
+                isUnread: true,
+                senderName: "Alex Rivera",
+                title: "Q4 Budget Deletion Check",
+                preview: "UniqueKeywordForFTSTest",
+                updatedAt: now,
+                externalId: "AAMkDel1"
+            ),
+            whereLabel: "Outlook",
+            messages: [
+                MessageItem(id: "m-del1", threadId: "outlook-live-del1", authorName: "Alex Rivera", isFromUser: false, body: "UniqueKeywordForFTSTest", timestamp: now)
+            ]
+        )
+        let agent = ThreadDetail(
+            summary: InboxRowSummary(id: "orca-pane-del1", source: .orca, scope: .work, bucket: .inProgress, priority: .medium, isUnread: false, senderName: "Claude", projectName: "api", title: "Linked", preview: "Working", agentHarness: .claude, agentState: .working, updatedAt: now),
+            whereLabel: "api",
+            messages: []
+        )
+        try await db.upsertThreads([mail, agent], preserveUserBucket: false, pruneSource: nil)
+        try await db.linkThreads(humanThreadId: "outlook-live-del1", agentThreadId: "orca-pane-del1")
+        #expect(try await db.searchFTS(query: "UniqueKeywordForFTSTest").count == 1)
+
+        try await db.deleteThread(id: "outlook-live-del1")
+        #expect(try await db.fetchThreadDetail(id: "outlook-live-del1") == nil)
+        #expect(try await db.searchFTS(query: "UniqueKeywordForFTSTest").isEmpty)
+        #expect(try await db.fetchThreadDetail(id: "orca-pane-del1")?.summary.linkedThreadId == nil)
+
+        let folders = M365MCPClient.parseOutlookMailFolders([
+            ["id": "f-2", "displayName": "Receipts", "unreadItemCount": 1, "totalItemCount": 12],
+            ["id": "f-1", "displayName": "Archive", "unreadItemCount": 0, "totalItemCount": 420],
+            ["id": "", "displayName": "Invalid"]
+        ])
+        #expect(folders.count == 2)
+        #expect(folders.map(\.displayName) == ["Archive", "Receipts"])
+        #expect(folders[0].totalItemCount == 420)
+    }
 }

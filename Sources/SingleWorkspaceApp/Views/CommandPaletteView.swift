@@ -20,6 +20,10 @@ struct CommandPaletteView: View {
                 controller.closePalette()
                 controller.openCompose()
             },
+            PaletteCommand(id: "cmd-fluid-ui", label: "Customize Fluid UI / Ask Maintainer Agent…", hotkey: "⌘⇧U") {
+                controller.closePalette()
+                controller.openFluidUICustomizer()
+            },
             PaletteCommand(id: "cmd-new-agent", label: "New Orca worktree agent…", hotkey: "⌘⇧T") {
                 controller.closePalette()
                 controller.openNewAgentModal()
@@ -130,6 +134,18 @@ struct CommandPaletteView: View {
             PaletteCommand(id: "cmd-done", label: "Mark done", hotkey: "E") {
                 controller.closePalette()
                 Task { await controller.markDone() }
+            },
+            PaletteCommand(id: "cmd-outlook-archive", label: "Archive email in Outlook", hotkey: "⇧E") {
+                controller.closePalette()
+                Task { await controller.archiveOutlookEmail() }
+            },
+            PaletteCommand(id: "cmd-outlook-delete", label: "Delete email in Outlook", hotkey: "⌘⌫") {
+                controller.closePalette()
+                Task { await controller.deleteOutlookEmail() }
+            },
+            PaletteCommand(id: "cmd-outlook-forward", label: "Forward Outlook email…", hotkey: "⌘⇧F") {
+                controller.closePalette()
+                controller.openForwardCompose()
             },
             PaletteCommand(id: "cmd-mute", label: "Mute selected conversation", hotkey: "L") {
                 controller.closePalette()

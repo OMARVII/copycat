@@ -24,8 +24,8 @@ Switching between coding agent terminals, Microsoft Teams chats/channels, and Ou
   - Both threads stay bidirectionally linked (`Handed off to Claude · api-gateway`) — and once the agent finishes, click **Draft reply →** to pre-fill the Teams/Outlook composer with the agent's update (strictly un-sent until you review and hit `⌘↵`).
 - **Structured Workspaces — Unified or Dedicated (`⌘1` – `⌘4`)**
   - **All Inbox (`⌘1`):** Groups conversations cleanly **By Source** (`Teams · Outlook · Agents`) with collapsible sections and inline `/` filtering — or toggle **Timeline** in one click.
-  - **Teams (`⌘2`):** Native split-pane workspace separating **Direct Messages**, **Group Chats**, and **Subscribed Channels (`#`)** with real channel thread replies.
-  - **Outlook (`⌘3`):** Native split-pane email client with clickable links, Markdown & code-block rendering, collapsible quoted history, **To / CC** visibility, attachment chips, two-way Read/Unread sync (`U`), and **Reply / Reply all**.
+  - **Teams (`⌘2`):** Native split-pane workspace separating **Direct Messages**, **Group Chats**, and **Subscribed Channels (`#`)** with real channel thread replies and **New 1:1 DM** creation (`C` → Teams → New DM).
+  - **Outlook (`⌘3`):** Full direct-write email client — **Delete in Outlook (`⌘⌫`)**, **Archive in Outlook (`⇧E`)**, **Move to any Outlook folder**, **Forward (`⌘⇧F`)**, optional **"Mark Done archives in Outlook"** toggle, clickable links, Markdown & code blocks, collapsible quotes, **To / CC**, attachment chips, two-way Read/Unread sync (`U`), and **Reply / Reply all** (every destructive write or external send protected by the **5-second `Undo Z` grace window**).
   - **Orca Coding Agents (`⌘4` / `⌘⇧O`):** Full Orca-class agent command center — **By Project** tree (pinned worktrees, subagent nesting, scheduled **Automations**, **`+ New` worktree launcher `⌘⇧T`**) or **Unified Flow**, plus **`Chat | Diff | Terminal`** (`D` / `T`) with native color-coded git diff review + 1-click file comments back to the agent, live board status (`Todo` / `In progress` / `In review` / `Completed`), editable checkpoint notes, linked PR/Issue pills, and **Orchestration Decision Gate** resolution.
 - **Universal Quick Compose (`C` / `⌘N`) & Time-Based Snooze (`H`)**
   - Compose new Outlook emails (with colleague autocomplete + CC) or jump straight into Teams chats/channels from anywhere — always protected by the **5-second `Undo Z` safety grace bar**.
@@ -35,6 +35,9 @@ Switching between coding agent terminals, Microsoft Teams chats/channels, and Ou
   - Behind-window translucent macOS `.sidebar` vibrancy framing a crisp inset canvas, tactile `scale(0.97)` press physics, and 0ms instant keyboard transitions (`⌘K`, `⌘⇧O`, `⌘⇧D`).
   - Quiet **Up Next Meeting** strip (`Join ↗`) in the sidebar and **Actionable Menu Bar Popover (`cat.fill`)** for instant top-5 triage without leaving your editor.
   - High-signal-only macOS notifications (Teams DMs, `@mentions`, human emails, blocked Orca agents) + Dock unread badge (both toggleable in Settings).
+- **Fluid UI & Local Maintainer Agent (`⌘⇧U` / `~/.config/copycat/ui.json`)**
+  - Adapt Copycat's **accent color**, **row density**, **font family (`Geist` / `SF Pro` / `Mono`)**, **text scale**, **corner radius**, **sidebar width**, and **vibrancy** live with zero rebuild — via Settings, plain-English prompts (`⌘⇧U`), or by letting any local AI agent edit `~/.config/copycat/ui.json`.
+  - For deeper structural tweaks, click **Ask Maintainer Agent (`⌘↵`)** to spin up a local Orca worktree agent on your Copycat clone (or copy a self-contained prompt for Claude Code / Codex / Cursor / Antigravity). See [`docs/FLUID_UI.md`](./docs/FLUID_UI.md).
 - **Gmail-Speed Labeling & Standards-Based OAuth 2.1 MCP**
   - Press `F` to label, create on `Enter`, pick smart local suggestions, and auto-label future messages from that sender, channel, or project.
   - Auto-discovers existing Streamable HTTP MCP servers from **Claude Code**, **Claude Desktop**, **Cursor**, **Codex**, or **Antigravity** (or paste any URL) using RFC 9728 / RFC 8414 PKCE S256 with macOS Keychain storage.
@@ -101,8 +104,9 @@ To package a distributable drag-and-drop `.dmg` + `.zip` + `SHA256SUMS.txt` unde
 | Shortcut | Action |
 |---|---|
 | `⌘K` | Open Command Palette & instant FTS5 search |
-| `C` / `⌘N` | New Message (Outlook Email or Teams) |
+| `C` / `⌘N` | New Message (Outlook Email, Teams chat/channel, or New Teams DM) |
 | `⌘⇧T` | Launch a new isolated Orca worktree agent |
+| `⌘⇧U` | Open **Fluid UI & Local Maintainer Agent** customizer |
 | `⌘1` / `⌘2` / `⌘3` / `⌘4` / `⌘5` | All Inbox · Teams · Outlook · Agents · Connections |
 | `⌘,` | Settings |
 | `J` / `K` or `↑` / `↓` | Move cleanly in visual order (auto-scrolls) |
@@ -110,6 +114,8 @@ To package a distributable drag-and-drop `.dmg` + `.zip` + `SHA256SUMS.txt` unde
 | `/` | Inline quick filter + Unread toggle |
 | `A` / `⌘⇧A` | Hand off Teams/Outlook thread to an Orca Agent |
 | `D` / `T` | Toggle Agent **Git Diff** / **Terminal** tab |
+| `⇧E` / `⌘⌫` | **Archive** / **Delete** email directly in Outlook (5s `Undo Z`) |
+| `⌘⇧F` | **Forward** Outlook email (5s `Undo Z`) |
 | `H` | Snooze until Later today / Tomorrow 9am / Next Monday |
 | `F` | Quick label & auto-label future messages |
 | `⌘⇧N` | Create a new label in the sidebar |

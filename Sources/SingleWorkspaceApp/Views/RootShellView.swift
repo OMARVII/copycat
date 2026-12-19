@@ -58,7 +58,7 @@ struct RootShellView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var palette: DreamPalette {
-        DreamPalette.forMode(controller.themeMode)
+        DreamPalette.forMode(controller.themeMode, fluid: controller.fluidUI)
     }
 
     private var modalTransition: AnyTransition {
@@ -70,6 +70,7 @@ struct RootShellView: View {
     }
 
     var body: some View {
+        let _ = controller.fluidUIVersion
         ZStack {
             HStack(spacing: 0) {
                 sidebar
@@ -80,8 +81,12 @@ struct RootShellView: View {
             .padding(.bottom, 9)
             .background {
                 ZStack {
-                    NativeSidebarVibrancy(material: .sidebar)
-                    palette.appSurface.opacity(palette.isDark ? 0.78 : 0.72)
+                    if controller.fluidUI.translucentSidebar {
+                        NativeSidebarVibrancy(material: .sidebar)
+                        palette.appSurface.opacity(palette.isDark ? 0.78 : 0.72)
+                    } else {
+                        palette.appSurface
+                    }
                 }
                 .ignoresSafeArea()
             }
@@ -118,6 +123,11 @@ struct RootShellView: View {
 
             if controller.isNewAgentModalOpen {
                 NewOrcaAgentOverlay(controller: controller)
+                    .transition(modalTransition)
+            }
+
+            if controller.isFluidUIModalOpen {
+                FluidUICustomizerOverlay(controller: controller)
                     .transition(modalTransition)
             }
 
@@ -379,7 +389,7 @@ struct RootShellView: View {
             .padding(.leading, 12)
             .padding(.trailing, 10)
             .padding(.bottom, 4)
-            .frame(width: 204)
+            .frame(width: controller.fluidUI.sidebarWidth.points)
         }
     }
 
@@ -610,9 +620,9 @@ struct RootShellView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.appBg)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: controller.fluidUI.cornerStyle.panelRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: controller.fluidUI.cornerStyle.panelRadius, style: .continuous)
                 .strokeBorder(palette.line, lineWidth: 1)
         )
     }

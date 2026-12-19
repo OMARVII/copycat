@@ -690,6 +690,21 @@ public enum SnoozePreset: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Real Microsoft Outlook mail folder returned by `graphs__list_mail_folders`.
+public struct OutlookMailFolder: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let unreadItemCount: Int
+    public let totalItemCount: Int
+
+    public init(id: String, displayName: String, unreadItemCount: Int = 0, totalItemCount: Int = 0) {
+        self.id = id
+        self.displayName = displayName
+        self.unreadItemCount = unreadItemCount
+        self.totalItemCount = totalItemCount
+    }
+}
+
 public struct MessageItem: Identifiable, Equatable, Sendable {
     public let id: String
     public let threadId: String

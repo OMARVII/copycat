@@ -58,6 +58,10 @@ final class KeyboardRouter {
                 controller.closeNewAgentModal()
                 return true
             }
+            if controller.isFluidUIModalOpen {
+                controller.closeFluidUICustomizer()
+                return true
+            }
             if controller.handoffSourceThread != nil {
                 controller.closeAgentHandoff()
                 return true
@@ -148,11 +152,29 @@ final class KeyboardRouter {
             controller.openNewAgentModal()
             return true
         }
+        if flags == [.command, .shift] && chars == "u" {
+            controller.openFluidUICustomizer()
+            return true
+        }
+        if flags == [.command, .shift] && chars == "f" {
+            if (controller.destination == .inbox || controller.isSplitChannelDestination),
+               let thread = controller.activeThread, thread.summary.source == .outlook {
+                controller.openForwardCompose(for: thread)
+                return true
+            }
+        }
+        if flags == .command && event.keyCode == 51 && !isEditingText() && !controller.hasAnyModalOpen {
+            if controller.destination == .inbox || controller.destination == .outlook {
+                Task { await controller.deleteOutlookEmail() }
+                return true
+            }
+        }
 
         // 4. Strictly surface-scoped `⌘↵` Send (NEVER falls through to a hidden thread or filtered-out agent!)
         if flags == .command && event.keyCode == 36 {
             // Let modal sheets handle their own `.keyboardShortcut(.return, modifiers: .command)`
-            if controller.isComposeOpen || controller.handoffSourceThread != nil || controller.isNewAgentModalOpen {
+            if controller.isComposeOpen || controller.handoffSourceThread != nil
+                || controller.isNewAgentModalOpen || controller.isFluidUIModalOpen {
                 return false
             }
             if controller.hasAnyModalOpen {
@@ -245,6 +267,14 @@ final class KeyboardRouter {
         // Block ALL plain-key triage shortcuts whenever any modal is open
         if controller.hasAnyModalOpen {
             return false
+        }
+
+        // Shift+E archives Outlook email directly in Microsoft Graph (with 5s Undo grace window)
+        if !isEditingText() && flags == .shift && chars == "e" {
+            if controller.destination == .inbox || controller.destination == .outlook {
+                Task { await controller.archiveOutlookEmail() }
+                return true
+            }
         }
 
         // Do not intercept plain typing inside editable TextField / TextEditor

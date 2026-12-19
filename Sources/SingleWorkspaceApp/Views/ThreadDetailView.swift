@@ -283,6 +283,66 @@ struct ThreadDetailView: View {
                 Task { await controller.markDone(threadId: thread.id) }
             }
 
+            if thread.summary.source == .outlook {
+                CircleActionButton(icon: "archivebox", tooltip: "Archive in Outlook (⇧E)") {
+                    Task { await controller.archiveOutlookEmail(threadId: thread.id) }
+                }
+
+                CircleActionButton(icon: "arrowshape.turn.up.right", tooltip: "Forward email (⌘⇧F)") {
+                    controller.openForwardCompose(for: thread)
+                }
+
+                Menu {
+                    Button("Archive") {
+                        Task { await controller.archiveOutlookEmail(threadId: thread.id) }
+                    }
+                    if !controller.outlookMailFolders.isEmpty {
+                        Divider()
+                        ForEach(controller.outlookMailFolders) { folder in
+                            Button(folder.displayName) {
+                                Task {
+                                    await controller.moveOutlookEmail(
+                                        threadId: thread.id,
+                                        destinationId: folder.id,
+                                        destinationLabel: folder.displayName
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Divider()
+                        Button("Load Outlook folders…") {
+                            Task { await controller.loadOutlookMailFolders(forceRefresh: true) }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(p.dim)
+                        .frame(width: 27, height: 27)
+                        .clipShape(Circle())
+                        .overlay(Circle().strokeBorder(p.line, lineWidth: 1))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Move to Outlook folder")
+                .onAppear {
+                    if controller.outlookMailFolders.isEmpty && controller.m365Auth.signedIn {
+                        Task { await controller.loadOutlookMailFolders() }
+                    }
+                }
+
+                CircleActionButton(
+                    icon: "trash",
+                    tooltip: "Delete in Outlook (⌘⌫)",
+                    isActive: false,
+                    activeColor: p.danger
+                ) {
+                    Task { await controller.deleteOutlookEmail(threadId: thread.id) }
+                }
+            }
+
             CircleActionButton(icon: "bell.slash", tooltip: "Mute (L)") {
                 Task { await controller.snoozeLater(threadId: thread.id) }
             }

@@ -143,6 +143,7 @@ struct ShortcutsHelpOverlay: View {
         ("⌘K", "Search & commands"),
         ("C / ⌘N", "New message (Email / Teams)"),
         ("⌘⇧T", "New Orca worktree agent"),
+        ("⌘⇧U", "Fluid UI & Maintainer Agent"),
         ("⌘1 – ⌘4", "Inbox · Teams · Outlook · Agents"),
         ("⌘5 / ⌘,", "Connections · Settings"),
         ("J / K / ↑↓", "Next / previous item"),
@@ -155,14 +156,15 @@ struct ShortcutsHelpOverlay: View {
     private let rightItems: [(String, String)] = [
         ("A / ⌘⇧A", "Hand off to Orca agent"),
         ("D / T", "Agent Git Diff · Terminal"),
+        ("⇧E / ⌘⌫", "Archive · Delete in Outlook"),
+        ("⌘⇧F", "Forward Outlook email"),
         ("H", "Snooze until later"),
         ("F", "Quick label & auto-label"),
         ("U", "Toggle read / unread"),
         ("S", "Star / unstar"),
         ("R / ⌘↵", "Reply · Send (5s Undo on M365)"),
         ("E / L", "Mark done · Mute"),
-        ("Z / ⌘Z", "Undo (20-step stack)"),
-        ("⌘⇧O / ⌘⇧D", "Agents view · Theme")
+        ("Z / ⌘Z", "Undo · ⌘⇧O Agents · ⌘⇧D Theme")
     ]
 
     var body: some View {

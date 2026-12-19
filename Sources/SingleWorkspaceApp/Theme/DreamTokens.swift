@@ -148,18 +148,402 @@ public struct DreamPalette: Sendable {
         windowSurfaceNSColor: NSColor(calibratedRed: 0.133, green: 0.141, blue: 0.157, alpha: 1.0)
     )
 
-    public static func forMode(_ mode: ThemeMode) -> DreamPalette {
-        mode == .dark ? .dark : .light
+    public static func forMode(_ mode: ThemeMode, fluid: FluidUIConfig = .default) -> DreamPalette {
+        let base = mode == .dark ? dark : light
+        return base.applying(fluid: fluid)
+    }
+
+    public func applying(fluid: FluidUIConfig) -> DreamPalette {
+        guard fluid.accent != .vermilion else { return self }
+        let colors = fluid.accent.colors(isDark: isDark)
+        return DreamPalette(
+            isDark: isDark,
+            paper: paper,
+            appBg: appBg,
+            appSurface: appSurface,
+            appRaised: appRaised,
+            appSelected: appSelected,
+            line: line,
+            lineSubtle: lineSubtle,
+            lineStrong: lineStrong,
+            wash: wash,
+            washStrong: washStrong,
+            sidebarActive: sidebarActive,
+            rowHover: rowHover,
+            rowSelected: rowSelected,
+            text: text,
+            dim: dim,
+            faint: faint,
+            accent: colors.accent,
+            accentSoft: colors.soft,
+            accentText: colors.text,
+            success: success,
+            successSoft: successSoft,
+            danger: danger,
+            dangerSoft: dangerSoft,
+            primaryButtonBg: primaryButtonBg,
+            primaryButtonFg: primaryButtonFg,
+            brandClaude: brandClaude,
+            brandTeams: brandTeams,
+            brandOutlook: brandOutlook,
+            brandOrca: brandOrca,
+            brandWhatsApp: brandWhatsApp,
+            brandGmail: brandGmail,
+            barTrack: barTrack,
+            barActive: barActive,
+            cardShadow: cardShadow,
+            paletteShadow: paletteShadow,
+            windowSurfaceNSColor: windowSurfaceNSColor
+        )
+    }
+}
+
+// MARK: - Fluid UI Configuration (Live Hot-Reloadable via `~/.config/copycat/ui.json`)
+
+public enum FluidAccent: String, CaseIterable, Codable, Identifiable, Sendable {
+    case vermilion
+    case cobalt
+    case emerald
+    case violet
+    case rose
+    case graphite
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .vermilion: "Vermilion"
+        case .cobalt: "Cobalt"
+        case .emerald: "Emerald"
+        case .violet: "Violet"
+        case .rose: "Rose"
+        case .graphite: "Graphite"
+        }
+    }
+
+    public func colors(isDark: Bool) -> (accent: Color, text: Color, soft: Color) {
+        switch self {
+        case .vermilion:
+            return isDark
+                ? (Color(hex: 0xEE6018), Color(hex: 0xF49260), Color(hex: 0xEE6018, opacity: 0.15))
+                : (Color(hex: 0xEE6018), Color(hex: 0xB8470F), Color(hex: 0xEE6018, opacity: 0.10))
+        case .cobalt:
+            return isDark
+                ? (Color(hex: 0x3B82F6), Color(hex: 0x93C5FD), Color(hex: 0x3B82F6, opacity: 0.16))
+                : (Color(hex: 0x2563EB), Color(hex: 0x1D4ED8), Color(hex: 0x2563EB, opacity: 0.10))
+        case .emerald:
+            return isDark
+                ? (Color(hex: 0x10B981), Color(hex: 0x6EE7B7), Color(hex: 0x10B981, opacity: 0.15))
+                : (Color(hex: 0x059669), Color(hex: 0x047857), Color(hex: 0x059669, opacity: 0.10))
+        case .violet:
+            return isDark
+                ? (Color(hex: 0x8B5CF6), Color(hex: 0xC4B5FD), Color(hex: 0x8B5CF6, opacity: 0.16))
+                : (Color(hex: 0x7C3AED), Color(hex: 0x6D28D9), Color(hex: 0x7C3AED, opacity: 0.10))
+        case .rose:
+            return isDark
+                ? (Color(hex: 0xF43F5E), Color(hex: 0xFDA4AF), Color(hex: 0xF43F5E, opacity: 0.16))
+                : (Color(hex: 0xE11D48), Color(hex: 0xBE123C), Color(hex: 0xE11D48, opacity: 0.10))
+        case .graphite:
+            return isDark
+                ? (Color(hex: 0xA1A1AA), Color(hex: 0xE4E4E7), Color(hex: 0xA1A1AA, opacity: 0.16))
+                : (Color(hex: 0x3F3F46), Color(hex: 0x27272A), Color(hex: 0x3F3F46, opacity: 0.10))
+        }
+    }
+}
+
+public enum FluidDensity: String, CaseIterable, Codable, Identifiable, Sendable {
+    case compact
+    case standard
+    case comfortable
+
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .compact: "Compact"
+        case .standard: "Default"
+        case .comfortable: "Spacious"
+        }
+    }
+
+    public var inboxRowHeight: CGFloat {
+        switch self {
+        case .compact: 36
+        case .standard: 43
+        case .comfortable: 50
+        }
+    }
+}
+
+public enum FluidFontChoice: String, CaseIterable, Codable, Identifiable, Sendable {
+    case geist
+    case system
+    case mono
+
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .geist: "Geist"
+        case .system: "SF Pro"
+        case .mono: "Mono"
+        }
+    }
+}
+
+public enum FluidTextScale: String, CaseIterable, Codable, Identifiable, Sendable {
+    case compact
+    case standard
+    case large
+
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .compact: "Small"
+        case .standard: "Default"
+        case .large: "Large"
+        }
+    }
+
+    public var multiplier: CGFloat {
+        switch self {
+        case .compact: 0.93
+        case .standard: 1.0
+        case .large: 1.08
+        }
+    }
+}
+
+public enum FluidCornerStyle: String, CaseIterable, Codable, Identifiable, Sendable {
+    case sharp
+    case standard
+    case soft
+
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .sharp: "Sharp"
+        case .standard: "Default"
+        case .soft: "Soft"
+        }
+    }
+
+    public var panelRadius: CGFloat {
+        switch self {
+        case .sharp: 6
+        case .standard: 12
+        case .soft: 16
+        }
+    }
+}
+
+public enum FluidSidebarWidth: String, CaseIterable, Codable, Identifiable, Sendable {
+    case narrow
+    case standard
+    case wide
+
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .narrow: "Narrow"
+        case .standard: "Default"
+        case .wide: "Wide"
+        }
+    }
+
+    public var points: CGFloat {
+        switch self {
+        case .narrow: 184
+        case .standard: 204
+        case .wide: 232
+        }
+    }
+}
+
+/// Live local UI token config stored at `~/.config/copycat/ui.json`.
+/// Editable directly in Settings, via natural-language Fluid UI prompts, or by any local AI coding agent.
+public struct FluidUIConfig: Codable, Equatable, Sendable {
+    public var accent: FluidAccent
+    public var density: FluidDensity
+    public var fontFamily: FluidFontChoice
+    public var textScale: FluidTextScale
+    public var cornerStyle: FluidCornerStyle
+    public var sidebarWidth: FluidSidebarWidth
+    public var translucentSidebar: Bool
+
+    public static let `default` = FluidUIConfig(
+        accent: .vermilion,
+        density: .standard,
+        fontFamily: .geist,
+        textScale: .standard,
+        cornerStyle: .standard,
+        sidebarWidth: .standard,
+        translucentSidebar: true
+    )
+
+    public init(
+        accent: FluidAccent = .vermilion,
+        density: FluidDensity = .standard,
+        fontFamily: FluidFontChoice = .geist,
+        textScale: FluidTextScale = .standard,
+        cornerStyle: FluidCornerStyle = .standard,
+        sidebarWidth: FluidSidebarWidth = .standard,
+        translucentSidebar: Bool = true
+    ) {
+        self.accent = accent
+        self.density = density
+        self.fontFamily = fontFamily
+        self.textScale = textScale
+        self.cornerStyle = cornerStyle
+        self.sidebarWidth = sidebarWidth
+        self.translucentSidebar = translucentSidebar
+    }
+
+    public static var configFileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("copycat", isDirectory: true)
+            .appendingPathComponent("ui.json")
+    }
+
+    public static func loadFromDisk(url: URL = configFileURL) -> FluidUIConfig? {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(FluidUIConfig.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    public func saveToDisk(url: URL = configFileURL) {
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(self) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Deterministic <1ms local parser for plain-English cosmetic UI tweaks (e.g. "compact rows, cobalt accent, sharp corners").
+    public func applyingNaturalLanguage(_ rawPrompt: String) -> (config: FluidUIConfig, changes: [String], requestedTheme: ThemeMode?) {
+        let lower = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return (self, [], nil) }
+
+        var next = self
+        var changes: [String] = []
+        var theme: ThemeMode? = nil
+
+        if lower.contains("reset") || lower.contains("default ui") || lower.contains("restore default") {
+            return (.default, ["Reset Fluid UI to defaults"], nil)
+        }
+
+        // Theme
+        if lower.contains("dark mode") || lower.contains("dark theme") || lower == "dark" {
+            theme = .dark
+            changes.append("Dark theme")
+        } else if lower.contains("light mode") || lower.contains("light theme") || lower == "light" {
+            theme = .light
+            changes.append("Light theme")
+        }
+
+        // Accent color
+        if lower.contains("blue") || lower.contains("cobalt") {
+            next.accent = .cobalt
+            changes.append("Cobalt accent")
+        } else if lower.contains("green") || lower.contains("emerald") || lower.contains("mint") {
+            next.accent = .emerald
+            changes.append("Emerald accent")
+        } else if lower.contains("purple") || lower.contains("violet") || lower.contains("indigo") {
+            next.accent = .violet
+            changes.append("Violet accent")
+        } else if lower.contains("pink") || lower.contains("rose") || lower.contains("red") || lower.contains("crimson") {
+            next.accent = .rose
+            changes.append("Rose accent")
+        } else if lower.contains("mono") && lower.contains("accent") || lower.contains("graphite") || lower.contains("minimal") || lower.contains("grey") || lower.contains("gray") {
+            next.accent = .graphite
+            changes.append("Graphite accent")
+        } else if lower.contains("orange") || lower.contains("vermilion") {
+            next.accent = .vermilion
+            changes.append("Vermilion accent")
+        }
+
+        // Density
+        if lower.contains("compact") || lower.contains("dense") || lower.contains("tighter") || lower.contains("tight rows") {
+            next.density = .compact
+            changes.append("Compact row density")
+        } else if lower.contains("spacious") || lower.contains("comfortable") || lower.contains("roomy") || lower.contains("more padding") {
+            next.density = .comfortable
+            changes.append("Spacious row density")
+        }
+
+        // Font family
+        if lower.contains("sf pro") || lower.contains("system font") || lower.contains("apple font") {
+            next.fontFamily = .system
+            changes.append("SF Pro font")
+        } else if lower.contains("monospace") || lower.contains("mono font") || lower.contains("terminal font") {
+            next.fontFamily = .mono
+            changes.append("Monospace font")
+        } else if lower.contains("geist") {
+            next.fontFamily = .geist
+            changes.append("Geist font")
+        }
+
+        // Text scale
+        if lower.contains("larger text") || lower.contains("bigger text") || lower.contains("bigger font") || lower.contains("large font") || lower.contains("increase font") {
+            next.textScale = .large
+            changes.append("Larger text")
+        } else if lower.contains("smaller text") || lower.contains("smaller font") || lower.contains("small font") || lower.contains("decrease font") {
+            next.textScale = .compact
+            changes.append("Smaller text")
+        }
+
+        // Corners
+        if lower.contains("sharp") || lower.contains("square") || lower.contains("less rounded") {
+            next.cornerStyle = .sharp
+            changes.append("Sharp corners")
+        } else if lower.contains("soft") || lower.contains("rounder") || lower.contains("rounded") || lower.contains("pill") {
+            next.cornerStyle = .soft
+            changes.append("Soft corners")
+        }
+
+        // Sidebar width & vibrancy
+        if lower.contains("narrow sidebar") || lower.contains("slimmer sidebar") || lower.contains("smaller sidebar") {
+            next.sidebarWidth = .narrow
+            changes.append("Narrow sidebar")
+        } else if lower.contains("wider sidebar") || lower.contains("wide sidebar") || lower.contains("bigger sidebar") {
+            next.sidebarWidth = .wide
+            changes.append("Wide sidebar")
+        }
+        if lower.contains("solid sidebar") || lower.contains("no vibrancy") || lower.contains("opaque sidebar") || lower.contains("disable blur") {
+            next.translucentSidebar = false
+            changes.append("Solid sidebar")
+        } else if lower.contains("translucent") || lower.contains("glass") || lower.contains("vibrancy") {
+            next.translucentSidebar = true
+            changes.append("Translucent sidebar")
+        }
+
+        return (next, changes, theme)
     }
 }
 
 public enum DreamFont {
+    @MainActor public static var activeChoice: FluidFontChoice = .geist
+    @MainActor public static var activeScale: CGFloat = 1.0
+
+    @MainActor
     public static func sans(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        Font.custom("Geist", size: size).weight(weight)
+        let scaled = size * activeScale
+        switch activeChoice {
+        case .geist:
+            return Font.custom("Geist", size: scaled).weight(weight)
+        case .system:
+            return Font.system(size: scaled, weight: weight, design: .default)
+        case .mono:
+            return Font.custom("Geist Mono", size: scaled * 0.94).weight(weight)
+        }
     }
 
+    @MainActor
     public static func mono(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        Font.custom("Geist Mono", size: size).weight(weight)
+        Font.custom("Geist Mono", size: size * activeScale).weight(weight)
     }
 }
 

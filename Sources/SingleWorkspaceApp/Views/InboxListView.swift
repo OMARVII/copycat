@@ -564,6 +564,7 @@ struct InboxListView: View {
             folders: controller.folders,
             isSelected: controller.selectedThreadId == row.id,
             showHiddenReason: !isViewingCustomCollection && controller.activeBucket == .hidden,
+            rowHeight: controller.fluidUI.density.inboxRowHeight,
             onOpen: {
                 controller.selectedThreadId = row.id
                 if row.source == .orca {
@@ -598,6 +599,12 @@ struct InboxListView: View {
             },
             onMarkDone: {
                 Task { await controller.markDone(threadId: row.id) }
+            },
+            onArchiveOutlook: {
+                Task { await controller.archiveOutlookEmail(threadId: row.id) }
+            },
+            onDeleteOutlook: {
+                Task { await controller.deleteOutlookEmail(threadId: row.id) }
             },
             onMute: {
                 Task { await controller.snoozeLater(threadId: row.id) }
@@ -747,6 +754,7 @@ private struct InboxRowView: View {
     let folders: [InboxFolder]
     let isSelected: Bool
     let showHiddenReason: Bool
+    let rowHeight: CGFloat
     let onOpen: () -> Void
     let onPromote: () -> Void
     let onQuickLabel: () -> Void
@@ -756,6 +764,8 @@ private struct InboxRowView: View {
     let onAssignFolder: (String?) -> Void
     let onStartNewFolder: () -> Void
     let onMarkDone: () -> Void
+    let onArchiveOutlook: () -> Void
+    let onDeleteOutlook: () -> Void
     let onMute: () -> Void
 
     @Environment(\.dream) private var p
@@ -876,6 +886,10 @@ private struct InboxRowView: View {
                         inlineActionIcon("clock", active: row.snoozeUntil != nil, help: "Snooze (H)", action: onSnooze)
                         inlineActionIcon(row.isStarred ? "star.fill" : "star", active: row.isStarred, activeColor: Color(hex: 0xD99018), help: row.isStarred ? "Unstar (S)" : "Star (S)", action: onToggleStar)
                         inlineActionIcon("checkmark", active: false, help: "Mark done (E)", action: onMarkDone)
+                        if row.source == .outlook {
+                            inlineActionIcon("archivebox", active: false, help: "Archive in Outlook (⇧E)", action: onArchiveOutlook)
+                            inlineActionIcon("trash", active: false, activeColor: p.danger, help: "Delete in Outlook (⌘⌫)", action: onDeleteOutlook)
+                        }
                         inlineActionIcon("bell.slash", active: false, help: "Mute (L)", action: onMute)
                     }
                     .fixedSize()
@@ -948,7 +962,7 @@ private struct InboxRowView: View {
             }
             .padding(.leading, 10)
             .padding(.trailing, 12)
-            .frame(height: 43)
+            .frame(height: rowHeight)
             .background(
                 RoundedRectangle(cornerRadius: 7.5, style: .continuous)
                     .fill(isSelected ? p.rowSelected : (hovered ? p.rowHover : Color.clear))
@@ -995,6 +1009,10 @@ private struct InboxRowView: View {
             }
             Divider()
             Button("Mark done (E)", action: onMarkDone)
+            if row.source == .outlook {
+                Button("Archive in Outlook (⇧E)", action: onArchiveOutlook)
+                Button("Delete in Outlook (⌘⌫)", role: .destructive, action: onDeleteOutlook)
+            }
             Button("Mute (L)", action: onMute)
         }
     }

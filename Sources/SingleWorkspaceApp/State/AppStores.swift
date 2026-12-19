@@ -176,10 +176,15 @@ public final class WorkspaceController {
         sendingThreadIds.contains(threadId)
     }
 
-    // Teams Channels, Upcoming Meetings, Contacts & Native Notifications
+    // Teams Channels, Outlook Mail Folders, Direct Write Preferences & Fluid UI
     public var availableTeamsChannels: [TeamsChannelDescriptor] = []
     public var subscribedChannelIds: Set<String> = []
     public var isLoadingChannels: Bool = false
+    public var outlookMailFolders: [OutlookMailFolder] = []
+    public var isLoadingMailFolders: Bool = false
+    public var forwardSourceThread: ThreadDetail? = nil
+    public var isFluidUIModalOpen: Bool = false
+    public var pendingRemovedThreadIds: Set<String> = []
     public var upcomingEvents: [CalendarEventSummary] = []
     public var knownContacts: [ColleagueContact] = []
     public var notificationsEnabled: Bool = UserDefaults.standard.object(forKey: "sw.notificationsEnabled") as? Bool ?? true {
@@ -191,11 +196,18 @@ public final class WorkspaceController {
             NotificationBridge.shared.updateDockBadge(count: needsYouCount, enabled: dockBadgeEnabled)
         }
     }
+    public var archiveOutlookOnDone: Bool = UserDefaults.standard.object(forKey: "sw.archiveOutlookOnDone") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(archiveOutlookOnDone, forKey: "sw.archiveOutlookOnDone") }
+    }
+    public var fluidUI: FluidUIConfig = .default
+    public var fluidUIVersion: Int = 0
+    private var lastFluidConfigModDate: Date? = nil
 
     public var hasAnyModalOpen: Bool {
         isPaletteOpen || isOAuthModalVisible || quickLabelTargetRow != nil
             || snoozeTargetRow != nil || handoffSourceThread != nil
-            || isComposeOpen || isNewAgentModalOpen || showShortcutsOverlay || showOnboarding
+            || isComposeOpen || isNewAgentModalOpen || isFluidUIModalOpen
+            || showShortcutsOverlay || showOnboarding
     }
 
     public var nextUpcomingMeeting: CalendarEventSummary? {
@@ -244,6 +256,7 @@ public final class WorkspaceController {
         let threadId: String
         let body: String
         let restoreComposerDraft: Bool
+        var restorePendingRemoval: Bool = false
     }
     private var pendingOutboxUndoStack: [PendingOutboxUndoEntry] = []
     public var orcaRuntimeConnected: Bool = false
@@ -335,6 +348,7 @@ public final class WorkspaceController {
         didBootstrap = true
 
         if !inMemoryMode {
+            loadInitialFluidUIConfig()
             try? await database.purgeLegacyDemoData()
             NotificationBridge.shared.configureIfBundled()
             NotificationBridge.shared.onOpenThread = { [weak self] threadId in
@@ -437,7 +451,9 @@ public final class WorkspaceController {
         snoozeTargetRow = nil
         handoffSourceThread = nil
         isComposeOpen = false
+        forwardSourceThread = nil
         isNewAgentModalOpen = false
+        isFluidUIModalOpen = false
         showShortcutsOverlay = false
     }
 
@@ -1017,6 +1033,18 @@ public final class WorkspaceController {
 
     public func openCompose() {
         dismissAllOverlays()
+        forwardSourceThread = nil
+        rebuildKnownContacts()
+        withAnimation(DreamMotion.modalEnter) {
+            isComposeOpen = true
+        }
+    }
+
+    public func openForwardCompose(for thread: ThreadDetail? = nil) {
+        let target = thread ?? activeThread
+        guard let target, target.summary.source == .outlook else { return }
+        dismissAllOverlays()
+        forwardSourceThread = target
         rebuildKnownContacts()
         withAnimation(DreamMotion.modalEnter) {
             isComposeOpen = true
@@ -1026,6 +1054,7 @@ public final class WorkspaceController {
     public func closeCompose() {
         withAnimation(DreamMotion.modalExit) {
             isComposeOpen = false
+            forwardSourceThread = nil
         }
     }
 
@@ -1382,6 +1411,7 @@ public final class WorkspaceController {
 
         let q = inlineFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = pool.filter { row in
+            if pendingRemovedThreadIds.contains(row.id) { return false }
             if destination == .inbox, let source = activeSourceFilter, row.source != source { return false }
             if let scope = activeScopeFilter, row.scope != scope { return false }
             if unreadOnlyFilter && !row.isUnread { return false }
@@ -1677,6 +1707,11 @@ public final class WorkspaceController {
         guard let id = resolveTargetThreadId(explicit: threadId),
               let current = allWorkRows.first(where: { $0.id == id }) else { return }
 
+        if current.source == .outlook && archiveOutlookOnDone && m365Auth.signedIn {
+            await archiveOutlookEmail(threadId: id)
+            return
+        }
+
         let previousBucket = current.bucket
         pushUndo(.bucket(threadId: id, previousBucket: previousBucket, hadSnoozeUntil: current.snoozeUntil))
         try? await database.updateBucket(threadId: id, bucket: .closed, hiddenReason: nil)
@@ -1689,6 +1724,364 @@ public final class WorkspaceController {
         await reloadAll()
         if wasOpen {
             await advanceAfterClosingCurrentThread()
+        }
+    }
+
+    // MARK: - Direct Write into Outlook & Teams (Delete, Archive, Move Folder, Forward, New Teams DM)
+
+    public func loadOutlookMailFolders(forceRefresh: Bool = false) async {
+        guard m365Auth.signedIn else { return }
+        isLoadingMailFolders = true
+        let fetched = await m365MCP.fetchOutlookMailFolders(forceRefresh: forceRefresh)
+        isLoadingMailFolders = false
+        if !fetched.isEmpty {
+            outlookMailFolders = fetched
+        }
+    }
+
+    public func deleteOutlookEmail(threadId: String? = nil) async {
+        guard let id = resolveTargetThreadId(explicit: threadId),
+              let row = allWorkRows.first(where: { $0.id == id }),
+              row.source == .outlook else { return }
+        await enqueueOutlookDirectMutation(
+            row: row,
+            hudKey: "⌘⌫",
+            hudLabel: "Deleting",
+            pendingToast: "Deleting \"\(row.title.prefix(34))\" in Outlook in 5s…",
+            perform: { mcp, msgId in
+                await mcp.deleteOutlookMail(messageId: msgId, subject: row.title)
+            }
+        )
+    }
+
+    public func archiveOutlookEmail(threadId: String? = nil) async {
+        guard let id = resolveTargetThreadId(explicit: threadId),
+              let row = allWorkRows.first(where: { $0.id == id }),
+              row.source == .outlook else { return }
+        await enqueueOutlookDirectMutation(
+            row: row,
+            hudKey: "⇧E",
+            hudLabel: "Archiving",
+            pendingToast: "Archiving in Outlook in 5s…",
+            perform: { mcp, msgId in
+                await mcp.moveOutlookMail(messageId: msgId, destinationId: "archive", destinationLabel: "Archive")
+            }
+        )
+    }
+
+    public func moveOutlookEmail(threadId: String, destinationId: String, destinationLabel: String) async {
+        guard let row = allWorkRows.first(where: { $0.id == threadId }),
+              row.source == .outlook else { return }
+        await enqueueOutlookDirectMutation(
+            row: row,
+            hudKey: "M",
+            hudLabel: destinationLabel,
+            pendingToast: "Moving to \(destinationLabel) in Outlook in 5s…",
+            perform: { mcp, msgId in
+                await mcp.moveOutlookMail(messageId: msgId, destinationId: destinationId, destinationLabel: destinationLabel)
+            }
+        )
+    }
+
+    private func enqueueOutlookDirectMutation(
+        row: InboxRowSummary,
+        hudKey: String,
+        hudLabel: String,
+        pendingToast: String,
+        perform: @escaping @Sendable (M365MCPClient, String) async -> ExternalDeliveryResult
+    ) async {
+        guard !sendingThreadIds.contains(row.id) else {
+            showToast(ToastPayload(message: "An action is already pending for this email", isError: true))
+            return
+        }
+        guard await m365MCP.isSignedIn() else {
+            showToast(ToastPayload(message: "Sign in to Microsoft 365 in Connections first", isError: true))
+            return
+        }
+        guard let msgId = row.externalId, !msgId.isEmpty else {
+            showToast(ToastPayload(message: "Missing Outlook message ID — sync first", isError: true))
+            return
+        }
+
+        sendingThreadIds.insert(row.id)
+        pendingRemovedThreadIds.insert(row.id)
+        let wasOpen = (openThreadId == row.id)
+        applyLocalFilter()
+        if wasOpen {
+            await advanceAfterClosingCurrentThread()
+        }
+        showKeyHUD(hudKey, hudLabel)
+
+        let mcp = self.m365MCP
+        let threadId = row.id
+        if let action = try? await outboxEngine.enqueue(
+            threadId: threadId,
+            source: .outlook,
+            targetLabel: row.title,
+            body: hudLabel,
+            originalDraft: nil,
+            performDelivery: { _ in
+                await perform(mcp, msgId)
+            },
+            onResult: { [weak self] completed, result in
+                await MainActor.run {
+                    guard let self else { return }
+                    self.pendingOutboxUndoStack.removeAll { $0.actionId == completed.id }
+                    self.sendingThreadIds.remove(threadId)
+                    self.pendingRemovedThreadIds.remove(threadId)
+                    if result.delivered {
+                        Task {
+                            try? await self.database.deleteThread(id: threadId)
+                            self.invalidateDetailCache(id: threadId)
+                            self.clearedTodayCount += 1
+                            await self.reloadAll()
+                            self.showToast(ToastPayload(message: result.message))
+                        }
+                    } else {
+                        self.applyLocalFilter()
+                        self.showToast(ToastPayload(message: "Outlook write failed: \(result.message)", isError: true))
+                    }
+                }
+            }
+        ) {
+            pendingOutboxUndoStack.append(PendingOutboxUndoEntry(
+                actionId: action.id,
+                threadId: threadId,
+                body: "",
+                restoreComposerDraft: false,
+                restorePendingRemoval: true
+            ))
+            showToast(ToastPayload(
+                message: pendingToast,
+                isPendingOutbox: true,
+                undoActionId: action.id
+            ))
+        } else {
+            sendingThreadIds.remove(threadId)
+            pendingRemovedThreadIds.remove(threadId)
+            applyLocalFilter()
+            showToast(ToastPayload(message: "Could not schedule Outlook action", isError: true))
+        }
+    }
+
+    public func forwardOutlookEmail(sourceThread: ThreadDetail, to: [String], comment: String) async {
+        guard await m365MCP.isSignedIn() else {
+            showToast(ToastPayload(message: "Sign in to Microsoft 365 in Connections to forward email", isError: true))
+            return
+        }
+        guard let msgId = sourceThread.summary.externalId, !msgId.isEmpty else {
+            showToast(ToastPayload(message: "Missing Outlook message ID", isError: true))
+            return
+        }
+        let targetLabel = to.first ?? "Recipient"
+        let mcp = self.m365MCP
+        showKeyHUD("⌘↵", "Forwarding in 5s")
+        if let action = try? await outboxEngine.enqueue(
+            threadId: "forward-\(sourceThread.id)",
+            source: .outlook,
+            targetLabel: targetLabel,
+            body: comment,
+            originalDraft: nil,
+            performDelivery: { _ in
+                await mcp.forwardOutlookMail(messageId: msgId, to: to, comment: comment)
+            },
+            onResult: { [weak self] completed, result in
+                await MainActor.run {
+                    self?.pendingOutboxUndoStack.removeAll { $0.actionId == completed.id }
+                    self?.showToast(ToastPayload(message: result.message, isError: !result.delivered))
+                }
+            }
+        ) {
+            pendingOutboxUndoStack.append(PendingOutboxUndoEntry(
+                actionId: action.id,
+                threadId: "forward-\(sourceThread.id)",
+                body: comment,
+                restoreComposerDraft: false
+            ))
+            showToast(ToastPayload(
+                message: "Forwarding to \(targetLabel) in 5s…",
+                isPendingOutbox: true,
+                undoActionId: action.id
+            ))
+        }
+    }
+
+    public func sendNewTeamsDM(recipientEmail: String, recipientName: String, text: String) async {
+        guard await m365MCP.isSignedIn() else {
+            showToast(ToastPayload(message: "Sign in to Microsoft 365 in Connections to send on Teams", isError: true))
+            return
+        }
+        let cleanEmail = recipientEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanEmail.contains("@") else {
+            showToast(ToastPayload(message: "Enter a colleague's work email address", isError: true))
+            return
+        }
+        let label = recipientName.isEmpty ? cleanEmail : recipientName
+        let mcp = self.m365MCP
+        showKeyHUD("⌘↵", "Sending in 5s")
+        if let action = try? await outboxEngine.enqueue(
+            threadId: "new-teams-dm-\(UUID().uuidString)",
+            source: .teams,
+            targetLabel: label,
+            body: text,
+            originalDraft: nil,
+            performDelivery: { _ in
+                await mcp.createAndSendTeamsDM(recipientEmail: cleanEmail, recipientName: label, text: text)
+            },
+            onResult: { [weak self] completed, result in
+                await MainActor.run {
+                    self?.pendingOutboxUndoStack.removeAll { $0.actionId == completed.id }
+                    self?.showToast(ToastPayload(message: result.message, isError: !result.delivered))
+                    if result.delivered {
+                        Task { await self?.syncM365(silent: true) }
+                    }
+                }
+            }
+        ) {
+            pendingOutboxUndoStack.append(PendingOutboxUndoEntry(
+                actionId: action.id,
+                threadId: action.threadId,
+                body: text,
+                restoreComposerDraft: false
+            ))
+            showToast(ToastPayload(
+                message: "Sending Teams DM to \(label) in 5s…",
+                isPendingOutbox: true,
+                undoActionId: action.id
+            ))
+        }
+    }
+
+    // MARK: - Fluid UI Live Engine (`~/.config/copycat/ui.json`) & Local Maintainer Agent
+
+    private func loadInitialFluidUIConfig() {
+        let url = FluidUIConfig.configFileURL
+        if let loaded = FluidUIConfig.loadFromDisk(url: url) {
+            fluidUI = loaded
+            DreamFont.activeChoice = loaded.fontFamily
+            DreamFont.activeScale = loaded.textScale.multiplier
+            lastFluidConfigModDate = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+        } else {
+            fluidUI.saveToDisk(url: url)
+            lastFluidConfigModDate = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+        }
+    }
+
+    public func reloadFluidUIFromDiskIfChanged() {
+        guard !inMemoryMode else { return }
+        let url = FluidUIConfig.configFileURL
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modDate = attrs[.modificationDate] as? Date else { return }
+        if let last = lastFluidConfigModDate, modDate <= last { return }
+        lastFluidConfigModDate = modDate
+        if let loaded = FluidUIConfig.loadFromDisk(url: url), loaded != fluidUI {
+            fluidUI = loaded
+            DreamFont.activeChoice = loaded.fontFamily
+            DreamFont.activeScale = loaded.textScale.multiplier
+            fluidUIVersion &+= 1
+            showToast(ToastPayload(message: "Adapted Fluid UI from ui.json"))
+        }
+    }
+
+    public func applyFluidUI(_ next: FluidUIConfig, toast: String? = nil) {
+        fluidUI = next
+        DreamFont.activeChoice = next.fontFamily
+        DreamFont.activeScale = next.textScale.multiplier
+        fluidUIVersion &+= 1
+        if !inMemoryMode {
+            next.saveToDisk()
+            lastFluidConfigModDate = (try? FileManager.default.attributesOfItem(atPath: FluidUIConfig.configFileURL.path)[.modificationDate]) as? Date
+        }
+        if let toast {
+            showToast(ToastPayload(message: toast))
+        }
+    }
+
+    public func resetFluidUI() {
+        applyFluidUI(.default, toast: "Reset Fluid UI to defaults")
+    }
+
+    public func openFluidUICustomizer() {
+        dismissAllOverlays()
+        withAnimation(DreamMotion.modalEnter) {
+            isFluidUIModalOpen = true
+        }
+    }
+
+    public func closeFluidUICustomizer() {
+        withAnimation(DreamMotion.modalExit) {
+            isFluidUIModalOpen = false
+        }
+    }
+
+    /// Applies instant local token adaptations for any matching plain-English request (`<1ms`, zero rebuild).
+    @discardableResult
+    public func applyFluidPrompt(_ prompt: String) -> [String] {
+        let parsed = fluidUI.applyingNaturalLanguage(prompt)
+        if let requestedTheme = parsed.requestedTheme {
+            themeMode = requestedTheme
+        }
+        if !parsed.changes.isEmpty {
+            applyFluidUI(parsed.config, toast: "Fluid UI updated: \(parsed.changes.joined(separator: " · "))")
+        }
+        return parsed.changes
+    }
+
+    public func buildMaintainerAgentPrompt(request: String) -> String {
+        let trimmed = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        return """
+        Copycat local UI customization request:
+        "\(trimmed)"
+
+        Live token file (hot-reloaded with zero rebuild):
+        ~/.config/copycat/ui.json
+
+        If this needs SwiftUI layout/component changes beyond ui.json:
+        - Tokens & typography: Sources/SingleWorkspaceApp/Theme/DreamTokens.swift
+        - Sidebar & shell: Sources/SingleWorkspaceApp/Views/RootShellView.swift
+        - Inbox list & rows: Sources/SingleWorkspaceApp/Views/InboxListView.swift
+        - Teams / Outlook split view: Sources/SingleWorkspaceApp/Views/ChannelSplitView.swift
+        - Thread reader & composer: Sources/SingleWorkspaceApp/Views/ThreadDetailView.swift
+        - Orca Agents view: Sources/SingleWorkspaceApp/Views/OrcaAgentsView.swift
+
+        Preserve Copycat's strict invariants: pure Swift 6 + SwiftUI + AppKit, <50 MB idle RAM, Light + Dark parity, zero auto-send.
+        Verify with `./scripts/test.sh && ./scripts/bundle-app.sh`.
+        """
+    }
+
+    public func copyMaintainerPrompt(request: String) {
+        let prompt = buildMaintainerAgentPrompt(request: request)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        showToast(ToastPayload(message: "Copied Maintainer Agent prompt — paste into Claude Code, Codex, or Antigravity"))
+    }
+
+    public func launchMaintainerAgent(request: String, agent: OrcaSpawnAgentChoice = .claude) async {
+        let trimmed = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        // First apply any live Fluid UI token changes immediately!
+        _ = applyFluidPrompt(trimmed)
+        let fullPrompt = buildMaintainerAgentPrompt(request: trimmed)
+
+        // Find the local Copycat repo in Orca if registered
+        let copycatRepo = orcaProjects.first {
+            let n = $0.name.lowercased()
+            let p = $0.path.lowercased()
+            return n.contains("copycat") || n.contains("single-workspace") || p.contains("copycat") || p.contains("single-workspace")
+        }
+        if let repo = copycatRepo {
+            closeFluidUICustomizer()
+            let slug = "ui-\(OrcaBridge.sanitizeWorktreeSlug(String(trimmed.prefix(22))))"
+            await spawnNewOrcaAgent(
+                repoId: repo.id,
+                name: slug,
+                agent: agent,
+                prompt: fullPrompt,
+                comment: "Fluid UI tweak: \(String(trimmed.prefix(64)))"
+            )
+        } else {
+            copyMaintainerPrompt(request: trimmed)
+            closeFluidUICustomizer()
         }
     }
 
@@ -1978,7 +2371,11 @@ public final class WorkspaceController {
             if cancelled {
                 sendingThreadIds.remove(pending.threadId)
                 showKeyHUD("Z", "Undo")
-                if pending.restoreComposerDraft {
+                if pending.restorePendingRemoval {
+                    pendingRemovedThreadIds.remove(pending.threadId)
+                    applyLocalFilter()
+                    showToast(ToastPayload(message: "Cancelled — email kept in Outlook"))
+                } else if pending.restoreComposerDraft {
                     if openThreadId == pending.threadId && draftText.isEmpty {
                         draftText = pending.body
                     } else {
@@ -2541,6 +2938,8 @@ public final class WorkspaceController {
         knownContacts = []
         availableTeamsChannels = []
         subscribedChannelIds = []
+        outlookMailFolders = []
+        pendingRemovedThreadIds = []
         knownNotifiedRowStamps = knownNotifiedRowStamps.filter { !$0.key.hasPrefix("teams-") && !$0.key.hasPrefix("outlook-") }
         m365Auth = await m365MCP.authStatus()
         await connectorRegistry.updateHealth(ConnectorHealth(
@@ -2812,6 +3211,7 @@ public final class WorkspaceController {
                 try? await Task.sleep(nanoseconds: intervalSeconds * 1_000_000_000)
                 guard !Task.isCancelled else { break }
                 tick += 1
+                await MainActor.run { self?.reloadFluidUIFromDiskIfChanged() }
                 await self?.syncOrcaLive(silent: true)
                 if tick % 5 == 0 {
                     await self?.syncM365(silent: true)

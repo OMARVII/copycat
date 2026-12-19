@@ -318,6 +318,12 @@ struct ChannelSplitView: View {
             onMarkDone: {
                 Task { await controller.markDone(threadId: row.id) }
             },
+            onArchiveOutlook: {
+                Task { await controller.archiveOutlookEmail(threadId: row.id) }
+            },
+            onDeleteOutlook: {
+                Task { await controller.deleteOutlookEmail(threadId: row.id) }
+            },
             onMute: {
                 Task { await controller.snoozeLater(threadId: row.id) }
             },
@@ -509,6 +515,8 @@ private struct ChannelSplitCard: View {
     let onAssignFolder: (String?) -> Void
     let onStartNewFolder: () -> Void
     let onMarkDone: () -> Void
+    let onArchiveOutlook: () -> Void
+    let onDeleteOutlook: () -> Void
     let onMute: () -> Void
     let onPromote: () -> Void
 
@@ -582,7 +590,12 @@ private struct ChannelSplitCard: View {
                             HStack(spacing: 3) {
                                 miniIcon("tag", active: row.folderId != nil, help: "Label (F)", action: onQuickLabel)
                                 miniIcon("clock", active: row.snoozeUntil != nil, help: "Snooze (H)", action: onSnooze)
-                                miniIcon("checkmark", active: false, help: "Mark done (E)", action: onMarkDone)
+                                if !isTeams {
+                                    miniIcon("archivebox", active: false, help: "Archive in Outlook (⇧E)", action: onArchiveOutlook)
+                                    miniIcon("trash", active: false, color: p.danger, help: "Delete in Outlook (⌘⌫)", action: onDeleteOutlook)
+                                } else {
+                                    miniIcon("checkmark", active: false, help: "Mark done (E)", action: onMarkDone)
+                                }
                             }
                         } else {
                             Text(RelativeTimeFormatter.shortAge(from: row.updatedAt))
@@ -723,6 +736,10 @@ private struct ChannelSplitCard: View {
             }
             Divider()
             Button("Mark done (E)", action: onMarkDone)
+            if !isTeams {
+                Button("Archive in Outlook (⇧E)", action: onArchiveOutlook)
+                Button("Delete in Outlook (⌘⌫)", role: .destructive, action: onDeleteOutlook)
+            }
             Button("Mute (L)", action: onMute)
         }
     }

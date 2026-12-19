@@ -8,7 +8,7 @@ struct MenuBarPopoverView: View {
     @Bindable var controller: WorkspaceController
     @Environment(\.openWindow) private var openWindow
 
-    private var p: DreamPalette { DreamPalette.forMode(controller.themeMode) }
+    private var p: DreamPalette { DreamPalette.forMode(controller.themeMode, fluid: controller.fluidUI) }
 
     private var topUrgentRows: [InboxRowSummary] {
         Array(

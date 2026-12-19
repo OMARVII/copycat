@@ -485,22 +485,33 @@ struct QuickComposeOverlay: View {
         var id: String { rawValue }
     }
 
+    enum TeamsComposeMode: String, CaseIterable, Identifiable {
+        case existing = "Existing chat"
+        case newDM = "New DM"
+        var id: String { rawValue }
+    }
+
     @State private var channel: ComposeChannel = .outlook
+    @State private var teamsMode: TeamsComposeMode = .existing
     @State private var toField: String = ""
     @State private var ccField: String = ""
     @State private var showCC: Bool = false
     @State private var subject: String = ""
     @State private var bodyText: String = ""
     @State private var selectedTeamsThreadId: String = ""
+    @State private var teamsDMRecipient: String = ""
     @FocusState private var toFocused: Bool
     @FocusState private var bodyFocused: Bool
+
+    private var isForwardMode: Bool { controller.forwardSourceThread != nil }
 
     private var teamsTargets: [InboxRowSummary] {
         controller.allWorkRows.filter { $0.source == .teams }
     }
 
     private var contactSuggestions: [ColleagueContact] {
-        let q = toField.split(separator: ",").last.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let activeInput = (channel == .teams && teamsMode == .newDM) ? teamsDMRecipient : toField
+        let q = activeInput.split(separator: ",").last.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
         guard !q.isEmpty, !q.contains("@") else { return [] }
         return controller.knownContacts.filter {
             $0.name.localizedCaseInsensitiveContains(q) || $0.email.localizedCaseInsensitiveContains(q)
@@ -516,33 +527,35 @@ struct QuickComposeOverlay: View {
             VStack(alignment: .leading, spacing: 0) {
                 // Header + segmented channel toggle
                 HStack(spacing: 12) {
-                    Text("New Message")
+                    Text(isForwardMode ? "Forward Email" : "New Message")
                         .font(DreamFont.sans(14.5, weight: .semibold))
                         .foregroundStyle(p.text)
 
-                    HStack(spacing: 2) {
-                        ForEach(ComposeChannel.allCases) { ch in
-                            let active = channel == ch
-                            Button {
-                                channel = ch
-                            } label: {
-                                HStack(spacing: 5) {
-                                    SourceTile(source: ch == .outlook ? .outlook : .teams, size: 13)
-                                    Text(ch.rawValue)
-                                        .font(DreamFont.sans(11.5, weight: active ? .medium : .regular))
-                                        .foregroundStyle(active ? p.text : p.dim)
+                    if !isForwardMode {
+                        HStack(spacing: 2) {
+                            ForEach(ComposeChannel.allCases) { ch in
+                                let active = channel == ch
+                                Button {
+                                    channel = ch
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        SourceTile(source: ch == .outlook ? .outlook : .teams, size: 13)
+                                        Text(ch.rawValue)
+                                            .font(DreamFont.sans(11.5, weight: active ? .medium : .regular))
+                                            .foregroundStyle(active ? p.text : p.dim)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 23)
+                                    .background(active ? p.appRaised : Color.clear)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                                 }
-                                .padding(.horizontal, 9)
-                                .frame(height: 23)
-                                .background(active ? p.appRaised : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                                .buttonStyle(DreamPressButtonStyle(scale: 0.98))
                             }
-                            .buttonStyle(DreamPressButtonStyle(scale: 0.98))
                         }
+                        .padding(2)
+                        .background(p.wash)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .padding(2)
-                    .background(p.wash)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
                     Spacer()
 
@@ -635,17 +648,29 @@ struct QuickComposeOverlay: View {
                         .padding(.vertical, 6)
                         .overlay(alignment: .bottom) { Rectangle().fill(p.lineSubtle).frame(height: 1) }
                     } else {
-                        // Teams target chat / channel picker
+                        // Teams target: Existing chat/channel OR start a new 1:1 DM via `graphs__create_chat`
                         HStack(spacing: 8) {
                             Text("To")
                                 .font(DreamFont.sans(12, weight: .medium))
                                 .foregroundStyle(p.faint)
                                 .frame(width: 36, alignment: .leading)
 
-                            if teamsTargets.isEmpty {
+                            if teamsMode == .newDM {
+                                TextField("colleague@company.com", text: $teamsDMRecipient)
+                                    .textFieldStyle(.plain)
+                                    .font(DreamFont.sans(13))
+                                    .foregroundStyle(p.text)
+                                    .onChange(of: teamsDMRecipient) { _, val in
+                                        let token = val.trimmingCharacters(in: .whitespaces)
+                                        if token.count >= 2 && !token.contains("@") {
+                                            controller.searchComposeContacts(query: token)
+                                        }
+                                    }
+                            } else if teamsTargets.isEmpty {
                                 Text("Sync Microsoft Teams first in Connections")
                                     .font(DreamFont.sans(12.5))
                                     .foregroundStyle(p.faint)
+                                Spacer()
                             } else {
                                 Picker("", selection: $selectedTeamsThreadId) {
                                     ForEach(teamsTargets) { row in
@@ -655,9 +680,49 @@ struct QuickComposeOverlay: View {
                                 .labelsHidden()
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
+
+                            HStack(spacing: 2) {
+                                ForEach(TeamsComposeMode.allCases) { m in
+                                    let active = teamsMode == m
+                                    Button(m.rawValue) { teamsMode = m }
+                                        .font(DreamFont.sans(10.5, weight: active ? .medium : .regular))
+                                        .foregroundStyle(active ? p.text : p.dim)
+                                        .padding(.horizontal, 7)
+                                        .frame(height: 21)
+                                        .background(active ? p.appRaised : Color.clear)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        .buttonStyle(DreamPressButtonStyle(scale: 0.98))
+                                }
+                            }
+                            .padding(2)
+                            .background(p.wash)
+                            .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
                         }
                         .padding(.vertical, 6)
                         .overlay(alignment: .bottom) { Rectangle().fill(p.lineSubtle).frame(height: 1) }
+
+                        if teamsMode == .newDM && !contactSuggestions.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(contactSuggestions) { person in
+                                        Button {
+                                            teamsDMRecipient = person.email
+                                        } label: {
+                                            Text("\(person.name) · \(person.email)")
+                                                .font(DreamFont.sans(11))
+                                                .foregroundStyle(p.text)
+                                                .lineLimit(1)
+                                                .padding(.horizontal, 8)
+                                                .frame(height: 22)
+                                                .background(p.wash)
+                                                .clipShape(Capsule())
+                                        }
+                                        .buttonStyle(DreamPressButtonStyle())
+                                    }
+                                }
+                            }
+                            .frame(height: 24)
+                        }
                     }
 
                     ZStack(alignment: .topLeading) {
@@ -697,11 +762,18 @@ struct QuickComposeOverlay: View {
                         Spacer()
 
                         let canSend: Bool = {
-                            guard controller.m365Auth.signedIn, !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            guard controller.m365Auth.signedIn else { return false }
+                            if isForwardMode {
+                                return toField.contains("@")
+                            }
+                            guard !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                                 return false
                             }
                             if channel == .outlook {
                                 return toField.contains("@")
+                            }
+                            if teamsMode == .newDM {
+                                return teamsDMRecipient.contains("@")
                             }
                             return !selectedTeamsThreadId.isEmpty && !controller.isSending(threadId: selectedTeamsThreadId)
                         }()
@@ -709,7 +781,7 @@ struct QuickComposeOverlay: View {
                         Button {
                             sendAction()
                         } label: {
-                            Text("Send ⌘↵")
+                            Text(isForwardMode ? "Forward ⌘↵" : "Send ⌘↵")
                                 .font(DreamFont.sans(12.5, weight: .medium))
                                 .foregroundStyle(canSend ? p.primaryButtonFg : p.faint)
                                 .padding(.horizontal, 14)
@@ -733,12 +805,20 @@ struct QuickComposeOverlay: View {
             .padding(.top, 56)
         }
         .onAppear {
-            if controller.destination == .teams {
-                channel = .teams
+            if let fwd = controller.forwardSourceThread {
+                channel = .outlook
+                let rawSubj = fwd.summary.title
+                subject = rawSubj.lowercased().hasPrefix("fwd:") ? rawSubj : "Fwd: \(rawSubj)"
+                toFocused = true
+                bodyFocused = false
+            } else {
+                if controller.destination == .teams {
+                    channel = .teams
+                }
+                selectedTeamsThreadId = teamsTargets.first?.id ?? ""
+                toFocused = (channel == .outlook)
+                bodyFocused = (channel == .teams)
             }
-            selectedTeamsThreadId = teamsTargets.first?.id ?? ""
-            toFocused = (channel == .outlook)
-            bodyFocused = (channel == .teams)
         }
     }
 
@@ -751,6 +831,14 @@ struct QuickComposeOverlay: View {
 
     private func sendAction() {
         let trimmedBody = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let fwd = controller.forwardSourceThread {
+            let toList = toField.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+            controller.closeCompose()
+            Task {
+                await controller.forwardOutlookEmail(sourceThread: fwd, to: toList, comment: trimmedBody)
+            }
+            return
+        }
         guard !trimmedBody.isEmpty else { return }
         if channel == .outlook {
             let toList = toField.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
@@ -759,6 +847,13 @@ struct QuickComposeOverlay: View {
             controller.closeCompose()
             Task {
                 await controller.sendNewOutlookEmail(to: toList, cc: ccList, subject: subj, body: trimmedBody)
+            }
+        } else if teamsMode == .newDM {
+            let email = teamsDMRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchedName = controller.knownContacts.first(where: { $0.email.caseInsensitiveCompare(email) == .orderedSame })?.name ?? email
+            controller.closeCompose()
+            Task {
+                await controller.sendNewTeamsDM(recipientEmail: email, recipientName: matchedName, text: trimmedBody)
             }
         } else if !selectedTeamsThreadId.isEmpty {
             let targetId = selectedTeamsThreadId
@@ -968,5 +1063,288 @@ struct NewOrcaAgentOverlay: View {
             selectedRepoId = controller.orcaProjects.first?.id ?? ""
             nameFocused = true
         }
+    }
+}
+
+// MARK: - 5. Fluid UI Live Customizer & Local Maintainer Agent (`⌘⇧U`)
+
+struct FluidUICustomizerOverlay: View {
+    @Bindable var controller: WorkspaceController
+    @Environment(\.dream) private var p
+
+    @State private var requestText: String = ""
+    @State private var selectedAgent: OrcaSpawnAgentChoice = .claude
+    @FocusState private var promptFocused: Bool
+
+    private var hasCopycatRepoInOrca: Bool {
+        controller.orcaProjects.contains {
+            let n = $0.name.lowercased()
+            let path = $0.path.lowercased()
+            return n.contains("copycat") || n.contains("single-workspace") || path.contains("copycat") || path.contains("single-workspace")
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(p.isDark ? 0.48 : 0.16)
+                .ignoresSafeArea()
+                .onTapGesture { controller.closeFluidUICustomizer() }
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(p.accent)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Fluid UI & Maintainer Agent")
+                            .font(DreamFont.sans(14.5, weight: .semibold))
+                            .foregroundStyle(p.text)
+                        Text("Adapt Copycat live via ~/.config/copycat/ui.json — or hand deeper tweaks to your local coding agent.")
+                            .font(DreamFont.sans(11.5))
+                            .foregroundStyle(p.faint)
+                    }
+                    Spacer()
+                    Button { controller.closeFluidUICustomizer() } label: {
+                        KeycapBadge(key: "ESC")
+                    }
+                    .buttonStyle(DreamPressButtonStyle())
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 13)
+                .overlay(alignment: .bottom) { Rectangle().fill(p.line).frame(height: 1) }
+
+                VStack(alignment: .leading, spacing: 13) {
+                    // Live Accent Swatches
+                    HStack(spacing: 10) {
+                        Text("Accent")
+                            .font(DreamFont.sans(12, weight: .medium))
+                            .foregroundStyle(p.dim)
+                            .frame(width: 78, alignment: .leading)
+                        HStack(spacing: 7) {
+                            ForEach(FluidAccent.allCases) { accent in
+                                let active = controller.fluidUI.accent == accent
+                                Button {
+                                    var next = controller.fluidUI
+                                    next.accent = accent
+                                    controller.applyFluidUI(next)
+                                } label: {
+                                    Circle()
+                                        .fill(accent.colors(isDark: p.isDark).accent)
+                                        .frame(width: 18, height: 18)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(p.appRaised, lineWidth: active ? 2 : 0)
+                                                .padding(2)
+                                        )
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(active ? p.text : p.line, lineWidth: active ? 1.5 : 1)
+                                        )
+                                }
+                                .buttonStyle(DreamPressButtonStyle(scale: 0.92))
+                                .help(accent.label)
+                            }
+                        }
+                        Spacer()
+                        Button("Reset") {
+                            controller.resetFluidUI()
+                        }
+                        .font(DreamFont.sans(11.5))
+                        .foregroundStyle(p.faint)
+                        .buttonStyle(DreamPressButtonStyle())
+                    }
+
+                    // Live Segmented Pickers
+                    tokenRow("Density") {
+                        ForEach(FluidDensity.allCases) { d in
+                            segChip(d.label, active: controller.fluidUI.density == d) {
+                                var next = controller.fluidUI
+                                next.density = d
+                                controller.applyFluidUI(next)
+                            }
+                        }
+                    }
+
+                    tokenRow("Font") {
+                        ForEach(FluidFontChoice.allCases) { f in
+                            segChip(f.label, active: controller.fluidUI.fontFamily == f) {
+                                var next = controller.fluidUI
+                                next.fontFamily = f
+                                controller.applyFluidUI(next)
+                            }
+                        }
+                    }
+
+                    tokenRow("Text Size") {
+                        ForEach(FluidTextScale.allCases) { s in
+                            segChip(s.label, active: controller.fluidUI.textScale == s) {
+                                var next = controller.fluidUI
+                                next.textScale = s
+                                controller.applyFluidUI(next)
+                            }
+                        }
+                    }
+
+                    tokenRow("Corners") {
+                        ForEach(FluidCornerStyle.allCases) { c in
+                            segChip(c.label, active: controller.fluidUI.cornerStyle == c) {
+                                var next = controller.fluidUI
+                                next.cornerStyle = c
+                                controller.applyFluidUI(next)
+                            }
+                        }
+                    }
+
+                    tokenRow("Sidebar") {
+                        ForEach(FluidSidebarWidth.allCases) { w in
+                            segChip(w.label, active: controller.fluidUI.sidebarWidth == w) {
+                                var next = controller.fluidUI
+                                next.sidebarWidth = w
+                                controller.applyFluidUI(next)
+                            }
+                        }
+                        segChip(
+                            controller.fluidUI.translucentSidebar ? "Translucent" : "Solid",
+                            active: controller.fluidUI.translucentSidebar
+                        ) {
+                            var next = controller.fluidUI
+                            next.translucentSidebar.toggle()
+                            controller.applyFluidUI(next)
+                        }
+                    }
+
+                    Divider().overlay(p.lineSubtle)
+
+                    // Plain-English Fluid UI / Local Maintainer Agent Request
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("DESCRIBE ANY UI TWEAK (INSTANT OR LOCAL MAINTAINER AGENT)")
+                                .font(DreamFont.mono(9.5, weight: .medium))
+                                .tracking(0.7)
+                                .foregroundStyle(p.faint)
+                            Spacer()
+                            Button("Open ui.json") {
+                                controller.fluidUI.saveToDisk()
+                                NSWorkspace.shared.activateFileViewerSelecting([FluidUIConfig.configFileURL])
+                            }
+                            .font(DreamFont.mono(10))
+                            .foregroundStyle(p.accentText)
+                            .buttonStyle(DreamPressButtonStyle())
+                        }
+
+                        ZStack(alignment: .topLeading) {
+                            TextEditor(text: $requestText)
+                                .font(DreamFont.sans(13))
+                                .foregroundStyle(p.text)
+                                .scrollContentBackground(.hidden)
+                                .focused($promptFocused)
+                                .frame(height: 82)
+                                .padding(8)
+
+                            if requestText.isEmpty {
+                                Text("e.g. \"Compact rows, cobalt accent, sharp corners\" or \"Move timestamps left of badges and rebuild\"")
+                                    .font(DreamFont.sans(12.5))
+                                    .foregroundStyle(p.faint)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 10)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .background(p.appSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(promptFocused ? p.accent.opacity(0.55) : p.line, lineWidth: 1)
+                        )
+                    }
+
+                    HStack(spacing: 8) {
+                        let hasPrompt = !requestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+                        Button("Apply Live") {
+                            let applied = controller.applyFluidPrompt(requestText)
+                            if applied.isEmpty {
+                                controller.showToast(ToastPayload(message: "Needs code edit — click Ask Maintainer Agent to apply locally"))
+                            } else {
+                                requestText = ""
+                            }
+                        }
+                        .font(DreamFont.sans(12, weight: .medium))
+                        .foregroundStyle(hasPrompt ? p.text : p.faint)
+                        .padding(.horizontal, 11)
+                        .frame(height: 29)
+                        .background(p.wash)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .buttonStyle(DreamPressButtonStyle())
+                        .disabled(!hasPrompt)
+
+                        Spacer()
+
+                        if hasCopycatRepoInOrca {
+                            Picker("", selection: $selectedAgent) {
+                                ForEach(OrcaSpawnAgentChoice.allCases) { choice in
+                                    Text(choice.label).tag(choice)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 106)
+                        }
+
+                        Button {
+                            let req = requestText
+                            let choice = selectedAgent
+                            Task { await controller.launchMaintainerAgent(request: req, agent: choice) }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: hasCopycatRepoInOrca ? "cpu" : "doc.on.doc")
+                                    .font(.system(size: 10.5))
+                                Text(hasCopycatRepoInOrca ? "Ask Maintainer Agent ⌘↵" : "Copy Agent Prompt ⌘↵")
+                                    .font(DreamFont.sans(12, weight: .medium))
+                            }
+                            .foregroundStyle(hasPrompt ? p.primaryButtonFg : p.faint)
+                            .padding(.horizontal, 13)
+                            .frame(height: 29)
+                            .background(hasPrompt ? p.primaryButtonBg : p.wash)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(DreamPressButtonStyle())
+                        .disabled(!hasPrompt)
+                        .keyboardShortcut(.return, modifiers: .command)
+                    }
+                }
+                .padding(18)
+            }
+            .frame(width: 560)
+            .background(p.appRaised)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.line, lineWidth: 0.75))
+            .shadow(color: p.paletteShadow.opacity(0.6), radius: 26, x: 0, y: 14)
+            .padding(.top, 52)
+        }
+        .onAppear { promptFocused = true }
+    }
+
+    private func tokenRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            Text(label)
+                .font(DreamFont.sans(12, weight: .medium))
+                .foregroundStyle(p.dim)
+                .frame(width: 78, alignment: .leading)
+            HStack(spacing: 4) {
+                content()
+            }
+            Spacer()
+        }
+    }
+
+    private func segChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(DreamFont.sans(11.5, weight: active ? .medium : .regular))
+            .foregroundStyle(active ? p.accentText : p.dim)
+            .padding(.horizontal, 9)
+            .frame(height: 24)
+            .background(active ? p.accentSoft : p.wash)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .buttonStyle(DreamPressButtonStyle(scale: 0.97))
     }
 }

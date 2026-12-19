@@ -376,28 +376,56 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    // Appearance
-                    HStack {
-                        Text("Appearance")
-                            .font(DreamFont.sans(13.5, weight: .medium))
-                            .foregroundStyle(p.text)
-                        Spacer()
-                        HStack(spacing: 4) {
-                            ForEach(ThemeMode.allCases) { mode in
-                                Button(mode.label) {
-                                    controller.themeMode = mode
+                    // Appearance + Fluid UI & Local Maintainer Agent
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Appearance")
+                                .font(DreamFont.sans(13.5, weight: .medium))
+                                .foregroundStyle(p.text)
+                            Spacer()
+                            HStack(spacing: 4) {
+                                ForEach(ThemeMode.allCases) { mode in
+                                    Button(mode.label) {
+                                        controller.themeMode = mode
+                                    }
+                                    .font(DreamFont.sans(12, weight: controller.themeMode == mode ? .medium : .regular))
+                                    .foregroundStyle(controller.themeMode == mode ? p.text : p.dim)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 26)
+                                    .background(controller.themeMode == mode ? p.washStrong : Color.clear)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .buttonStyle(.plain)
                                 }
-                                .font(DreamFont.sans(12, weight: controller.themeMode == mode ? .medium : .regular))
-                                .foregroundStyle(controller.themeMode == mode ? p.text : p.dim)
-                                .padding(.horizontal, 12)
-                                .frame(height: 26)
-                                .background(controller.themeMode == mode ? p.washStrong : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .buttonStyle(.plain)
                             }
                         }
+                        .padding(14)
+
+                        Divider().overlay(p.lineSubtle).padding(.horizontal, 14)
+
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Fluid UI & Maintainer Agent")
+                                    .font(DreamFont.sans(13.5, weight: .medium))
+                                    .foregroundStyle(p.text)
+                                Text("Live accent, density, font & corners via ~/.config/copycat/ui.json — or ask a local agent to customize.")
+                                    .font(DreamFont.sans(12))
+                                    .foregroundStyle(p.faint)
+                            }
+                            Spacer()
+                            Button("Customize… (⌘⇧U)") {
+                                controller.openFluidUICustomizer()
+                            }
+                            .font(DreamFont.sans(12, weight: .medium))
+                            .foregroundStyle(p.accentText)
+                            .padding(.horizontal, 10)
+                            .frame(height: 27)
+                            .background(p.accentSoft)
+                            .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            .buttonStyle(DreamPressButtonStyle())
+                            .fixedSize()
+                        }
+                        .padding(14)
                     }
-                    .padding(14)
                     .background(p.appBg)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(p.line, lineWidth: 1))
@@ -435,6 +463,26 @@ struct SettingsView: View {
                             }
                             Spacer()
                             Toggle("", isOn: $controller.dockBadgeEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .tint(p.accent)
+                        }
+                        .padding(14)
+
+                        Divider().overlay(p.lineSubtle).padding(.horizontal, 14)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Mark Done (E) archives emails in Outlook")
+                                    .font(DreamFont.sans(13.5, weight: .medium))
+                                    .foregroundStyle(p.text)
+                                Text("Directly moves completed emails to Outlook Archive (with 5s Undo Z). Delete anytime with ⌘⌫.")
+                                    .font(DreamFont.sans(12))
+                                    .foregroundStyle(p.faint)
+                            }
+                            Spacer()
+                            Toggle("", isOn: $controller.archiveOutlookOnDone)
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                                 .controlSize(.small)

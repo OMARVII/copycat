@@ -168,6 +168,33 @@ struct SingleWorkspaceApp: App {
                 }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
 
+                Button("Customize Fluid UI & Maintainer Agent…") {
+                    guard !controller.isOAuthModalVisible else { return }
+                    controller.openFluidUICustomizer()
+                }
+                .keyboardShortcut("u", modifiers: [.command, .shift])
+
+                Button("Forward Outlook Email…") {
+                    guard !controller.isOAuthModalVisible else { return }
+                    if (controller.destination == .inbox || controller.isSplitChannelDestination),
+                       let thread = controller.activeThread, thread.summary.source == .outlook {
+                        controller.openForwardCompose(for: thread)
+                    }
+                }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+
+                Button("Archive in Outlook") {
+                    guard !controller.isOAuthModalVisible else { return }
+                    Task { await controller.archiveOutlookEmail() }
+                }
+                .keyboardShortcut("e", modifiers: .shift)
+
+                Button("Delete in Outlook") {
+                    guard !controller.isOAuthModalVisible else { return }
+                    Task { await controller.deleteOutlookEmail() }
+                }
+                .keyboardShortcut(.delete, modifiers: .command)
+
                 Button("Switch Agent View (By Project / Unified Flow)") {
                     guard !controller.isOAuthModalVisible else { return }
                     controller.selectAgentsView()

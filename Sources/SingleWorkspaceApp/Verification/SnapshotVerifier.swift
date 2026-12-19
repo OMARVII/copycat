@@ -262,6 +262,10 @@ enum SnapshotVerifier {
             await capture("17-new-orca-agent-modal.png")
             controller.closeNewAgentModal()
 
+            controller.openFluidUICustomizer()
+            await capture("32-fluid-ui-customizer-light.png")
+            controller.closeFluidUICustomizer()
+
             // 18. All Inbox (Dark Mode)
             controller.themeMode = .dark
             window.appearance = NSAppearance(named: .darkAqua)

@@ -254,6 +254,9 @@ public actor M365MCPClient {
     private var cachedProfile: M365UserProfile?
     private var cachedChannels: [TeamsChannelDescriptor] = []
     private var lastChannelListFetch: Date?
+    private var mailParentFolders: [String: String] = [:]
+    private var cachedMailFolders: [OutlookMailFolder] = []
+    private var lastMailFoldersFetch: Date?
 
     public init(
         keychain: KeychainStore = KeychainStore(),
@@ -351,6 +354,9 @@ public actor M365MCPClient {
             toolStrategy = nil
             cachedChannels = []
             lastChannelListFetch = nil
+            mailParentFolders = [:]
+            cachedMailFolders = []
+            lastMailFoldersFetch = nil
             if tokens?.endpointURL != normalized {
                 tokens = nil
                 cachedProfile = nil
@@ -447,6 +453,9 @@ public actor M365MCPClient {
         cachedProfile = nil
         cachedChannels = []
         lastChannelListFetch = nil
+        mailParentFolders = [:]
+        cachedMailFolders = []
+        lastMailFoldersFetch = nil
         keychain.delete(account: Self.tokenKeychainAccount)
     }
 
@@ -994,8 +1003,26 @@ public actor M365MCPClient {
     }
 
     private func syncOutlookMail(profile: M365UserProfile, limit: Int) async throws -> [ThreadDetail] {
-        let mailResp = try await callM365(op: "graphs__list_mail", args: ["top": limit])
-        let items = mailResp["value"] as? [[String: Any]] ?? []
+        let items: [[String: Any]]
+        let fetchedFromInboxFolder: Bool
+        if let folderResp = try? await callM365(op: "graphs__list_folder_mail", args: ["folderId": "inbox", "top": limit]),
+           let folderItems = folderResp["value"] as? [[String: Any]] {
+            items = folderItems
+            fetchedFromInboxFolder = true
+        } else {
+            let mailResp = try await callM365(op: "graphs__list_mail", args: ["top": limit])
+            items = mailResp["value"] as? [[String: Any]] ?? []
+            fetchedFromInboxFolder = false
+        }
+        for item in items {
+            if let id = item["id"] as? String {
+                if let pf = item["parentFolderId"] as? String, !pf.isEmpty {
+                    mailParentFolders[id] = pf
+                } else if fetchedFromInboxFolder {
+                    mailParentFolders[id] = "inbox"
+                }
+            }
+        }
         return items.compactMap { Self.buildOutlookThread(rawMail: $0, myEmail: profile.email) }
     }
 
@@ -1012,6 +1039,9 @@ public actor M365MCPClient {
 
     public func fetchFullMailDetail(messageId: String) async throws -> HydratedMailPayload {
         let resp = try await callM365(op: "graphs__get_mail", args: ["messageId": messageId])
+        if let pf = resp["parentFolderId"] as? String, !pf.isEmpty {
+            mailParentFolders[messageId] = pf
+        }
         let toSum = Self.extractRecipientSummary(from: resp, key: "toRecipients")
         let ccSum = Self.extractRecipientSummary(from: resp, key: "ccRecipients")
         let hasAtt = (resp["hasAttachments"] as? Bool) ?? false
@@ -1186,6 +1216,152 @@ public actor M365MCPClient {
                 "replyAll": replyAll
             ])
             return ExternalDeliveryResult(delivered: true, message: "Email reply sent via Outlook")
+        } catch {
+            return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
+        }
+    }
+
+    // MARK: - Direct Write Actions (Delete / Archive / Move / Forward Outlook Mail + Start New Teams DM)
+
+    private func resolveSourceFolderId(for messageId: String) async -> String {
+        if let known = mailParentFolders[messageId], !known.isEmpty {
+            return known
+        }
+        if let resp = try? await callM365(op: "graphs__get_mail", args: ["messageId": messageId]),
+           let pf = resp["parentFolderId"] as? String, !pf.isEmpty {
+            mailParentFolders[messageId] = pf
+            return pf
+        }
+        return "inbox"
+    }
+
+    public func deleteOutlookMail(messageId: String, subject: String) async -> ExternalDeliveryResult {
+        guard isSignedIn() else {
+            return ExternalDeliveryResult(delivered: false, message: "Sign in to Microsoft 365 in Connections to delete mail.")
+        }
+        guard !messageId.isEmpty else {
+            return ExternalDeliveryResult(delivered: false, message: "Missing Outlook message ID.")
+        }
+        let sourceFolderId = await resolveSourceFolderId(for: messageId)
+        do {
+            _ = try await callM365(op: "graphs__delete_mail", args: [
+                "messageId": messageId,
+                "sourceFolderId": sourceFolderId
+            ])
+            mailParentFolders.removeValue(forKey: messageId)
+            return ExternalDeliveryResult(delivered: true, message: "Deleted \"\(subject.prefix(40))\" in Outlook")
+        } catch {
+            return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
+        }
+    }
+
+    public func moveOutlookMail(
+        messageId: String,
+        destinationId: String,
+        destinationLabel: String
+    ) async -> ExternalDeliveryResult {
+        guard isSignedIn() else {
+            return ExternalDeliveryResult(delivered: false, message: "Sign in to Microsoft 365 in Connections to move mail.")
+        }
+        guard !messageId.isEmpty, !destinationId.isEmpty else {
+            return ExternalDeliveryResult(delivered: false, message: "Missing Outlook message or destination folder.")
+        }
+        let sourceFolderId = await resolveSourceFolderId(for: messageId)
+        do {
+            let resp = try await callM365(op: "graphs__move_mail", args: [
+                "messageId": messageId,
+                "sourceFolderId": sourceFolderId,
+                "destinationId": destinationId
+            ])
+            mailParentFolders.removeValue(forKey: messageId)
+            let movedId = resp["id"] as? String
+            return ExternalDeliveryResult(
+                delivered: true,
+                serverMessageId: movedId,
+                message: destinationId == "archive" ? "Archived in Outlook" : "Moved to \(destinationLabel) in Outlook"
+            )
+        } catch {
+            return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
+        }
+    }
+
+    public func forwardOutlookMail(messageId: String, to: [String], comment: String) async -> ExternalDeliveryResult {
+        guard isSignedIn() else {
+            return ExternalDeliveryResult(delivered: false, message: "Sign in to Microsoft 365 in Connections to forward mail.")
+        }
+        let cleanTo = to.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.contains("@") }
+        guard !cleanTo.isEmpty else {
+            return ExternalDeliveryResult(delivered: false, message: "Add at least one valid recipient email address.")
+        }
+        let recipients: [[String: Any]] = cleanTo.map { ["emailAddress": ["address": $0]] }
+        do {
+            _ = try await callM365(op: "graph_forward_mail", args: [
+                "messageId": messageId,
+                "comment": comment,
+                "toRecipients": recipients
+            ])
+            return ExternalDeliveryResult(delivered: true, message: "Forwarded to \(cleanTo.joined(separator: ", "))")
+        } catch {
+            return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
+        }
+    }
+
+    public func fetchOutlookMailFolders(forceRefresh: Bool = false) async -> [OutlookMailFolder] {
+        guard isSignedIn() else { return [] }
+        if !forceRefresh, !cachedMailFolders.isEmpty,
+           let last = lastMailFoldersFetch, Date().timeIntervalSince(last) < 600 {
+            return cachedMailFolders
+        }
+        guard let resp = try? await callM365(op: "graphs__list_mail_folders", args: ["top": 40]),
+              let items = resp["value"] as? [[String: Any]] else {
+            return cachedMailFolders
+        }
+        let parsed = Self.parseOutlookMailFolders(items)
+        cachedMailFolders = parsed
+        lastMailFoldersFetch = Date()
+        return parsed
+    }
+
+    public static func parseOutlookMailFolders(_ rawFolders: [[String: Any]]) -> [OutlookMailFolder] {
+        rawFolders.compactMap { item -> OutlookMailFolder? in
+            guard let id = item["id"] as? String, !id.isEmpty,
+                  let name = (item["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { return nil }
+            let unread = (item["unreadItemCount"] as? Int) ?? 0
+            let total = (item["totalItemCount"] as? Int) ?? 0
+            return OutlookMailFolder(id: id, displayName: name, unreadItemCount: unread, totalItemCount: total)
+        }
+        .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    public func createAndSendTeamsDM(
+        recipientEmail: String,
+        recipientName: String,
+        text: String
+    ) async -> ExternalDeliveryResult {
+        guard isSignedIn() else {
+            return ExternalDeliveryResult(delivered: false, message: "Sign in to Microsoft 365 in Connections to message on Teams.")
+        }
+        let cleanEmail = recipientEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanEmail.contains("@") else {
+            return ExternalDeliveryResult(delivered: false, message: "Enter a colleague's work email address.")
+        }
+        do {
+            let profile = try await fetchMyProfile()
+            let myIdentifier = profile.id.isEmpty ? profile.email : profile.id
+            let createResp = try await callM365(op: "graphs__create_chat", args: [
+                "chatType": "oneOnOne",
+                "memberUserIds": [myIdentifier, cleanEmail]
+            ])
+            guard let chatId = (createResp["id"] as? String) ?? (createResp["chatId"] as? String), !chatId.isEmpty else {
+                return ExternalDeliveryResult(delivered: false, message: "Could not resolve Teams 1:1 chat for \(cleanEmail).")
+            }
+            return await sendTeamsMessage(
+                chatId: chatId,
+                recipientType: "people",
+                recipientTarget: cleanEmail,
+                text: text
+            )
         } catch {
             return ExternalDeliveryResult(delivered: false, message: error.localizedDescription)
         }

@@ -818,6 +818,39 @@ public actor LocalDatabase {
         _ = sqlite3_step(stmt)
     }
 
+    /// Permanently removes a thread and its FTS entry from local SQLite (used after Outlook Delete / Archive direct write).
+    public func deleteThread(id: String) throws {
+        guard let db else { return }
+        try Self.execRaw(db: db, sql: "BEGIN IMMEDIATE;")
+        do {
+            var unlinkStmt: OpaquePointer?
+            defer { sqlite3_finalize(unlinkStmt) }
+            if sqlite3_prepare_v2(db, "UPDATE threads SET linked_thread_id = NULL WHERE linked_thread_id = ?;", -1, &unlinkStmt, nil) == SQLITE_OK, let unlinkStmt {
+                bindText(unlinkStmt, 1, id)
+                _ = sqlite3_step(unlinkStmt)
+            }
+
+            var ftsStmt: OpaquePointer?
+            defer { sqlite3_finalize(ftsStmt) }
+            if sqlite3_prepare_v2(db, "DELETE FROM threads_fts WHERE thread_id = ?;", -1, &ftsStmt, nil) == SQLITE_OK, let ftsStmt {
+                bindText(ftsStmt, 1, id)
+                _ = sqlite3_step(ftsStmt)
+            }
+
+            var delStmt: OpaquePointer?
+            defer { sqlite3_finalize(delStmt) }
+            if sqlite3_prepare_v2(db, "DELETE FROM threads WHERE id = ?;", -1, &delStmt, nil) == SQLITE_OK, let delStmt {
+                bindText(delStmt, 1, id)
+                _ = sqlite3_step(delStmt)
+            }
+
+            try Self.execRaw(db: db, sql: "COMMIT;")
+        } catch {
+            try? Self.execRaw(db: db, sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
     public func updateOrcaWorktreeMetadata(
         worktreeId: String,
         workspaceStatus: String?,
