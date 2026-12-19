@@ -310,10 +310,7 @@ struct ChannelSplitView: View {
                 Task { await controller.assignThread(row.id, toFolder: folderId) }
             },
             onStartNewFolder: {
-                controller.sidebarCollapsed = false
-                controller.foldersSectionExpanded = true
-                controller.isCreatingFolderInline = true
-                controller.newFolderNameInput = ""
+                controller.startNewLabel()
             },
             onMarkDone: {
                 Task { await controller.markDone(threadId: row.id) }

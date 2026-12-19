@@ -115,6 +115,8 @@ public final class WorkspaceController {
     public var foldersSectionExpanded: Bool = true
     public var isCreatingFolderInline: Bool = false
     public var newFolderNameInput: String = ""
+    var renamingFolderId: String? = nil
+    var renameFolderDraft: String = ""
     public var quickLabelTargetRow: InboxRowSummary? = nil
     public var quickLabelSelectedIndex: Int = 0
     public var snoozeTargetRow: InboxRowSummary? = nil

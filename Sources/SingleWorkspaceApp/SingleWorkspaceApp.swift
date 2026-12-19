@@ -144,10 +144,7 @@ struct SingleWorkspaceApp: App {
                     guard !controller.isOAuthModalVisible else { return }
                     controller.dismissAllOverlays()
                     controller.showOnboarding = false
-                    controller.sidebarCollapsed = false
-                    controller.foldersSectionExpanded = true
-                    controller.isCreatingFolderInline = true
-                    controller.newFolderNameInput = ""
+                    controller.startNewLabel()
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
 
