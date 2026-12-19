@@ -482,6 +482,7 @@ public final class WorkspaceController {
     public func focusReplyComposer() {
         composerExpanded = true
         focusComposerToken &+= 1
+        if let openThreadId { Task { await markShownThreadRead(openThreadId) } }
     }
 
     public func dismissAllOverlays() {
@@ -903,10 +904,28 @@ public final class WorkspaceController {
         }
         if let first = ordered.first {
             selectedThreadId = first.id
-            Task { await openThread(id: first.id) }
+            Task { await openThread(id: first.id, markingRead: false) }
         } else {
             selectedThreadId = nil
             closeThread()
+        }
+    }
+
+    /// The first message of Teams or Outlook is shown without anyone choosing it, so it stays unread
+    /// until the user acts on it.
+    private func markShownThreadRead(_ id: String) async {
+        guard openThreadId == id, let row = allWorkRows.first(where: { $0.id == id }), row.isUnread else { return }
+        try? await database.markRead(threadId: id)
+        if let idx = allWorkRows.firstIndex(where: { $0.id == id }) { allWorkRows[idx].isUnread = false }
+        if var detail = detailCache[id] {
+            detail.summary.isUnread = false
+            cacheDetail(detail)
+            if activeThread?.id == id { activeThread?.summary.isUnread = false }
+        }
+        applyLocalFilter()
+        if row.source == .outlook, let messageId = row.externalId {
+            let mcp = m365MCP
+            Task { await mcp.markOutlookMailRead(messageId: messageId, isRead: true) }
         }
     }
 
@@ -1007,6 +1026,7 @@ public final class WorkspaceController {
         guard let current = allWorkRows.first(where: { $0.id == threadId }) else { return }
         let wakeAt = preset.wakeDate()
         pushUndo(.bucket(threadId: threadId, previousBucket: current.bucket, hadSnoozeUntil: current.snoozeUntil))
+        await markShownThreadRead(threadId)
         try? await database.snoozeThread(threadId: threadId, until: wakeAt)
         invalidateDetailCache(id: threadId)
         clearedTodayCount += 1
@@ -1721,8 +1741,9 @@ public final class WorkspaceController {
         }
     }
 
-    public func openThread(id: String, forceLoad: Bool = false) async {
+    public func openThread(id: String, forceLoad: Bool = false, markingRead: Bool = true) async {
         if !forceLoad && openThreadId == id && activeThread?.id == id {
+            if markingRead { await markShownThreadRead(id) }
             return
         }
         if composerThreadId != id {
@@ -1759,7 +1780,7 @@ public final class WorkspaceController {
         // A conversation that was only skipped past also stays unread.
         guard openThreadId == id else { return }
 
-        detail.summary.isUnread = false
+        if markingRead { detail.summary.isUnread = false }
         cacheDetail(detail)
         activeThread = detail
         if let idx = visibleOrderedRows.firstIndex(where: { $0.id == id }) {
@@ -1767,8 +1788,8 @@ public final class WorkspaceController {
         }
         restoreDraft(for: detail)
 
-        try? await database.markRead(threadId: id)
-        if let idx = allWorkRows.firstIndex(where: { $0.id == id }), allWorkRows[idx].isUnread {
+        if markingRead { try? await database.markRead(threadId: id) }
+        if markingRead, let idx = allWorkRows.firstIndex(where: { $0.id == id }), allWorkRows[idx].isUnread {
             allWorkRows[idx].isUnread = false
             applyLocalFilter()
         }
@@ -1797,7 +1818,7 @@ public final class WorkspaceController {
             isHydratingThread = true
             Task { [weak self] in
                 guard let self else { return }
-                if wasUnread {
+                if wasUnread && markingRead {
                     await self.m365MCP.markOutlookMailRead(messageId: msgId, isRead: true)
                 }
                 let payload = try? await self.m365MCP.fetchFullMailDetail(messageId: msgId)
@@ -1995,6 +2016,7 @@ public final class WorkspaceController {
 
         let previousBucket = current.bucket
         pushUndo(.bucket(threadId: id, previousBucket: previousBucket, hadSnoozeUntil: current.snoozeUntil))
+        await markShownThreadRead(id)
         try? await database.updateBucket(threadId: id, bucket: .closed, hiddenReason: nil)
         invalidateDetailCache(id: id)
         clearedTodayCount += 1
@@ -2086,6 +2108,7 @@ public final class WorkspaceController {
 
         sendingThreadIds.insert(row.id)
         pendingRemovedThreadIds.insert(row.id)
+        await markShownThreadRead(row.id)
         let wasOpen = (openThreadId == row.id)
         applyLocalFilter()
         if wasOpen {
@@ -2279,6 +2302,7 @@ public final class WorkspaceController {
 
         let previousBucket = current.bucket
         pushUndo(.bucket(threadId: id, previousBucket: previousBucket, hadSnoozeUntil: current.snoozeUntil))
+        await markShownThreadRead(id)
         try? await database.updateBucket(threadId: id, bucket: .hidden, hiddenReason: "Muted by you")
         invalidateDetailCache(id: id)
         clearedTodayCount += 1
@@ -2353,6 +2377,7 @@ public final class WorkspaceController {
             }
             unsentDrafts.removeValue(forKey: thread.id)
         }
+        await markShownThreadRead(thread.id)
         showKeyHUD("⌘↵", "Sending in 5s")
 
         guard let action = try? await outboxEngine.enqueue(
