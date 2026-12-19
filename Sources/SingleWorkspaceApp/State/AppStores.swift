@@ -203,6 +203,10 @@ public final class WorkspaceController {
     public var fluidUIVersion: Int = 0
     private var lastFluidConfigModDate: Date? = nil
 
+    public var followUpRemindersEnabled: Bool = UserDefaults.standard.object(forKey: "sw.followUpRemindersEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(followUpRemindersEnabled, forKey: "sw.followUpRemindersEnabled") }
+    }
+
     public var hasAnyModalOpen: Bool {
         isPaletteOpen || isOAuthModalVisible || quickLabelTargetRow != nil
             || snoozeTargetRow != nil || handoffSourceThread != nil
@@ -3215,8 +3219,50 @@ public final class WorkspaceController {
                 await self?.syncOrcaLive(silent: true)
                 if tick % 5 == 0 {
                     await self?.syncM365(silent: true)
+                    await self?.bringBackUnansweredChats()
                 }
             }
+        }
+    }
+
+    /// Moves chats back to Needs reply when a question of yours got no answer.
+    /// Each one is checked on the server first, so "No reply" is never said about a chat that has one.
+    func bringBackUnansweredChats(
+        now: Date = Date(),
+        latestMessages: (@MainActor (ThreadDetail) async throws -> [MessageItem])? = nil
+    ) async {
+        guard followUpRemindersEnabled, let due = try? await database.chatsDueForFollowUp(now: now), !due.isEmpty else { return }
+        var broughtBack: [String] = []
+        var changed = false
+        for chat in due.prefix(5) {
+            let messages: [MessageItem]?
+            if let latestMessages {
+                messages = try? await latestMessages(chat)
+            } else {
+                messages = try? await m365MCP.fetchLatestTeamsMessages(chatId: chat.summary.externalId ?? "", threadId: chat.id)
+            }
+            // Couldn't check: say nothing and try again after the next sync.
+            guard let messages, let last = messages.max(by: { $0.timestamp < $1.timestamp }) else { continue }
+            // The user may have handled it while the check was running.
+            guard allWorkRows.first(where: { $0.id == chat.id })?.bucket == .inProgress else { continue }
+            if FollowUp.isDue(last, now: now) {
+                try? await database.updateBucket(threadId: chat.id, bucket: .needsYou, markRead: false)
+                broughtBack.append(chat.summary.channelOrWorkspace ?? chat.summary.senderName)
+            } else {
+                try? await database.replaceMessages(threadId: chat.id, messages: messages)
+                if !last.isFromUser && !M365MCPClient.isPureClosingAcknowledgment(last.body) {
+                    try? await database.updateReplyState(threadId: chat.id, replyState: .needsYourReply, bucket: .needsYou)
+                }
+            }
+            invalidateDetailCache(id: chat.id)
+            changed = true
+        }
+        guard changed else { return }
+        await reloadAll()
+        if let name = broughtBack.first {
+            showToast(ToastPayload(message: broughtBack.count == 1
+                ? "No reply from \(name) yet. Moved to Needs reply"
+                : "\(broughtBack.count) chats without a reply moved to Needs reply"))
         }
     }
 

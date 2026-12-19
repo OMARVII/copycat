@@ -943,6 +943,11 @@ private struct InboxRowView: View {
                         Text("Working")
                             .font(DreamFont.sans(11))
                             .foregroundStyle(p.accentText)
+                    } else if let followUp = FollowUp.label(for: row) {
+                        Text(followUp)
+                            .font(DreamFont.sans(11, weight: .medium))
+                            .foregroundStyle(p.accentText)
+                            .fixedSize()
                     } else if row.replyState == .youReplied {
                         Text("Replied")
                             .font(DreamFont.sans(11))

@@ -489,6 +489,26 @@ struct SettingsView: View {
                                 .tint(p.accent)
                         }
                         .padding(14)
+
+                        Divider().overlay(p.lineSubtle).padding(.horizontal, 14)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Follow-up reminders")
+                                    .font(DreamFont.sans(13.5, weight: .medium))
+                                    .foregroundStyle(p.text)
+                                Text("Bring a Teams chat back to Needs reply when your question gets no answer in 3 working days.")
+                                    .font(DreamFont.sans(12))
+                                    .foregroundStyle(p.faint)
+                            }
+                            Spacer()
+                            Toggle("", isOn: $controller.followUpRemindersEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .tint(p.accent)
+                        }
+                        .padding(14)
                     }
                     .background(p.appBg)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

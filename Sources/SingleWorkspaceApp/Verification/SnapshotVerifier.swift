@@ -520,6 +520,28 @@ enum SnapshotVerifier {
             ),
             ThreadDetail(
                 summary: InboxRowSummary(
+                    id: "teams-live-demo-followup",
+                    source: .teams,
+                    scope: .work,
+                    bucket: .needsYou,
+                    replyState: .youReplied,
+                    priority: .low,
+                    isUnread: false,
+                    senderName: "Sam Patel",
+                    title: "Sam Patel",
+                    preview: "You: Could you share the rollout dates?",
+                    updatedAt: now.addingTimeInterval(-4 * 86_400 - 3600),
+                    externalId: "19:demo-followup",
+                    recipientType: "chat",
+                    recipientTarget: "Sam Patel"
+                ),
+                whereLabel: "Sam Patel on Microsoft Teams",
+                messages: [
+                    MessageItem(id: "fu1", threadId: "teams-live-demo-followup", authorName: "You", isFromUser: true, body: "Could you share the rollout dates?", timestamp: now.addingTimeInterval(-4 * 86_400 - 3600))
+                ]
+            ),
+            ThreadDetail(
+                summary: InboxRowSummary(
                     id: "teams-live-demo-replied",
                     source: .teams,
                     scope: .work,

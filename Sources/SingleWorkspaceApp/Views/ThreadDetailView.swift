@@ -372,7 +372,12 @@ struct ThreadDetailView: View {
                     .foregroundStyle(p.faint)
                     .lineLimit(1)
 
-                if thread.summary.replyState != .none {
+                if let followUp = FollowUp.label(for: thread.summary) {
+                    Text("·").foregroundStyle(p.faint)
+                    Text(followUp)
+                        .font(DreamFont.sans(11.5, weight: .medium))
+                        .foregroundStyle(p.accentText)
+                } else if thread.summary.replyState != .none {
                     Text("·").foregroundStyle(p.faint)
                     replyStatusLabel(thread.summary.replyState)
                 }
