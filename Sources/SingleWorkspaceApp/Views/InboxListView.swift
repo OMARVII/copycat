@@ -29,6 +29,9 @@ struct InboxListView: View {
             if !controller.m365Auth.signedIn && (controller.destination == .teams || controller.destination == .outlook || isAllInboxRoot) {
                 m365ConnectBanner
             }
+            if isAllInboxRoot, let catchUp = controller.currentCatchUp {
+                CatchUpPanel(controller: controller, catchUp: catchUp)
+            }
             rowsContent
         }
         .background(p.appBg)

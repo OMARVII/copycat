@@ -296,6 +296,7 @@ public final class WorkspaceController {
     public var dbStats: DatabaseStats = DatabaseStats(totalThreads: 0, ftsIndexedThreads: 0, dbFileBytes: 0, walFileBytes: 0)
     public var isWindowOccluded: Bool = false
     let replyDrafter = ReplyDrafter()
+    let catchUp = CatchUpState()
 
     // Bounded in-memory LRU cache (max 40 ThreadDetails) for <0.5ms instant switching
     private var detailCache: [String: ThreadDetail] = [:]
@@ -366,6 +367,7 @@ public final class WorkspaceController {
         refreshTelemetry()
         startAdaptiveBackgroundSync()
         observeWindowOcclusion()
+        if !inMemoryMode { catchUp.start() }
 
         // Run local Orca sync immediately — never block UI or Orca on macOS Keychain IPC.
         let orcaTask = Task { [weak self] in
