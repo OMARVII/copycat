@@ -1757,7 +1757,7 @@ public actor M365MCPClient {
         let (senderName, senderEmail) = Self.extractOutlookSender(from: rawMail)
         let resolvedSender = !senderName.isEmpty ? senderName : (!senderEmail.isEmpty ? senderEmail : "Unknown sender")
 
-        let automationReason = classifyAutomatedEmail(senderName: resolvedSender, senderEmail: senderEmail, subject: subject)
+        let automationReason = classifyAutomatedEmail(senderName: resolvedSender, senderEmail: senderEmail, subject: subject, preview: preview)
         let isFromMe = !myEmail.isEmpty && senderEmail.lowercased() == myEmail.lowercased()
 
         let bucket: InboxBucket
@@ -1881,7 +1881,7 @@ public actor M365MCPClient {
         return ackSet.contains(normalized)
     }
 
-    public static func classifyAutomatedEmail(senderName: String, senderEmail: String, subject: String) -> String? {
+    public static func classifyAutomatedEmail(senderName: String, senderEmail: String, subject: String, preview: String = "") -> String? {
         let email = senderEmail.lowercased()
         let name = senderName.lowercased()
         let subj = subject.lowercased()
@@ -1908,13 +1908,27 @@ public actor M365MCPClient {
         }
         let alertTokens = [
             "angebot@", "alert@", "alerts@", "newsletter@", "digest@",
-            "marketing@", "updates@", "suchen.", "billing@", "receipts@", "invoice@",
-            "kundenservice@", "service@", "info@"
+            "marketing@", "updates@", "suchen.", "receipts@", "invoice@"
         ]
         if alertTokens.contains(where: { email.contains($0) }) {
             return "Newsletter / Alert"
         }
+        // Small companies answer customers from these addresses, so the address alone proves nothing.
+        let sharedMailboxes = ["info@", "billing@", "service@"]
+        if sharedMailboxes.contains(where: { email.contains($0) }), looksLikeBulkMail(subject: subj, preview: preview.lowercased()) {
+            return "Newsletter / Alert"
+        }
         return nil
+    }
+
+    private static func looksLikeBulkMail(subject: String, preview: String) -> Bool {
+        let replyPrefixes = ["re:", "aw:", "fw:", "fwd:", "wg:"]
+        guard !replyPrefixes.contains(where: { subject.hasPrefix($0) }) else { return false }
+        let bulkPhrases = [
+            "newsletter", "unsubscribe", "in your browser", "in browser",
+            "abmelden", "abbestellen", "im browser"
+        ]
+        return bulkPhrases.contains { subject.contains($0) || preview.contains($0) }
     }
 
     // MARK: - Streamable HTTP MCP Transport + Dynamic Tool Routing

@@ -358,6 +358,8 @@ public actor LocalDatabase {
                         if let snooze = prev.snoozeUntil, snooze > Date().timeIntervalSince1970 {
                             s.snoozeUntil = Date(timeIntervalSince1970: snooze)
                             s.bucket = .inProgress
+                        } else if prev.bucket == .hidden, wasMutedByMistake(db: db, now: s) {
+                            // Nothing to restore: the current rules decide where it goes.
                         } else if s.source == .outlook || s.source == .teams {
                             s.bucket = prev.bucket
                             s.replyState = prev.replyState
@@ -1484,6 +1486,16 @@ public actor LocalDatabase {
             if let id = colText(stmt, 0) { ids.append(id) }
         }
         return ids
+    }
+
+    /// Copycat muted this as a newsletter itself, and its current rules no longer would.
+    private func wasMutedByMistake(db: OpaquePointer, now incoming: InboxRowSummary) -> Bool {
+        guard incoming.source == .outlook, incoming.hiddenReason == nil else { return false }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT hidden_reason FROM threads WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+        bindText(stmt, 1, incoming.id)
+        return sqlite3_step(stmt) == SQLITE_ROW && colText(stmt, 0) == "Newsletter / Alert"
     }
 
     private func deleteByThread(db: OpaquePointer, table: String, threadId: String) throws {
