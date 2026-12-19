@@ -18,6 +18,11 @@ final class CopycatAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Closing the window leaves Copycat in the menu bar, still syncing and alerting.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             if let existing = NSApp.windows.first(where: { $0.canBecomeMain }) {

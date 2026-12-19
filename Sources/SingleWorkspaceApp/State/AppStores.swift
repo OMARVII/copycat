@@ -1373,6 +1373,7 @@ public final class WorkspaceController {
 
     private func notifyNewHighSignalRows(_ rows: [InboxRowSummary]) {
         let freshArrivalCutoff = bootDate.addingTimeInterval(-300)
+        var arrivals: [InboxRowSummary] = []
         for row in rows {
             let stamp = row.updatedAt.timeIntervalSince1970
             let prev = knownNotifiedRowStamps[row.id]
@@ -1389,10 +1390,9 @@ public final class WorkspaceController {
 
             let isHighSignal = (row.bucket == .needsYou && row.replyState == .needsYourReply && row.isUnread)
                 || (row.source == .orca && row.agentState == .blocked)
-            if isHighSignal {
-                NotificationBridge.shared.postHighSignalAlert(for: row, enabled: notificationsEnabled)
-            }
+            if isHighSignal { arrivals.append(row) }
         }
+        NotificationBridge.shared.postHighSignalAlerts(for: arrivals, enabled: notificationsEnabled)
     }
 
     public func applyLocalFilter() {
@@ -3233,7 +3233,7 @@ public final class WorkspaceController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let mainWindows = NSApp.windows.filter { $0.canBecomeMain }
-                let anyVisible = mainWindows.isEmpty || mainWindows.contains { $0.occlusionState.contains(.visible) }
+                let anyVisible = mainWindows.contains { $0.occlusionState.contains(.visible) }
                 let occluded = !anyVisible
                 self.isWindowOccluded = occluded
                 if occluded {
