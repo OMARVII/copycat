@@ -355,7 +355,8 @@ public actor LocalDatabase {
 
                     // Preserve explicit user triage, active snooze, woken snooze, and sent replies when no strictly newer activity arrived
                     if sameOrOlder {
-                        if let snooze = prev.snoozeUntil, snooze > Date().timeIntervalSince1970 {
+                        if let snooze = prev.snoozeUntil {
+                            // Kept even when it just ended, so the next reload can wake it.
                             s.snoozeUntil = Date(timeIntervalSince1970: snooze)
                             s.bucket = .inProgress
                         } else if s.source == .outlook || s.source == .teams {
