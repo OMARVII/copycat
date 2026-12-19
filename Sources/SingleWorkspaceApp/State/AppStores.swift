@@ -63,6 +63,9 @@ public struct ComposeDraft: Codable, Equatable, Sendable {
 
     public init() {}
 
+    /// One line for lists and notifications. A forward can go out without a note, so it falls back to the subject.
+    var summaryText: String { body.isEmpty ? subject : body }
+
     /// The subject of a forward is filled in for the user, so it doesn't count as something they wrote.
     public var isEmpty: Bool {
         [to, cc, forward == nil ? subject : "", body].allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -239,6 +242,7 @@ public final class WorkspaceController {
             || snoozeTargetRow != nil || handoffSourceThread != nil
             || isComposeOpen || isNewAgentModalOpen || isFluidUIModalOpen
             || showShortcutsOverlay || showOnboarding
+            || sendLaterTarget != nil || isScheduledListOpen
     }
 
     public var nextUpcomingMeeting: CalendarEventSummary? {
@@ -330,7 +334,13 @@ public final class WorkspaceController {
     private var composerThreadId: String? = nil
     private var undoStack: [UndoEntry] = []
     /// Messages in their undo window or on their way, newest last.
-    private var pendingSends: [UnsentDrafts.InFlight] = []
+    private(set) var pendingSends: [UnsentDrafts.InFlight] = []
+    /// Messages waiting for the time the user picked, soonest first.
+    var scheduledMessages: [ScheduledMessage] = []
+    var sendingScheduledIds: Set<String> = []
+    var sendLaterTarget: SendLaterTarget?
+    var isScheduledListOpen = false
+    @ObservationIgnored var scheduledSendTask: Task<Void, Never>?
     private var heldComposeDrafts: [ComposeDraft] = []
     private var didRestoreDrafts = false
     private var draftSaveTask: Task<Void, Never>?
@@ -349,7 +359,7 @@ public final class WorkspaceController {
     private var paletteSearchTask: Task<Void, Never>?
     private var peopleSearchTask: Task<Void, Never>?
     private var occlusionObserver: NSObjectProtocol?
-    private let inMemoryMode: Bool
+    let inMemoryMode: Bool
 
     public var currentUserDisplayName: String {
         if let name = m365Auth.userName, !name.isEmpty { return name }
@@ -391,6 +401,7 @@ public final class WorkspaceController {
             NotificationBridge.shared.configureIfBundled()
         }
         await restoreDraftsFromDisk()
+        startSendingScheduledMessages()
         discoveredMCPServers = await m365MCP.discoveredLocalServers()
         subscribedChannelIds = await m365MCP.subscribedChannelIds()
         m365Auth = await m365MCP.authStatus()
@@ -495,6 +506,8 @@ public final class WorkspaceController {
         isNewAgentModalOpen = false
         isFluidUIModalOpen = false
         showShortcutsOverlay = false
+        sendLaterTarget = nil
+        isScheduledListOpen = false
     }
 
     /// Jumps directly to any thread while preserving the right dedicated workspace (Teams/Outlook/Agents split pane).
@@ -1130,6 +1143,38 @@ public final class WorkspaceController {
         }
     }
 
+    /// Opens the time picker for whatever the visible composer holds.
+    func openSendLater() {
+        func hasText(_ text: String) -> Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let target: SendLaterTarget
+        if isComposeOpen {
+            guard canSendComposeDraft else { return }
+            target = .compose
+        } else {
+            guard !hasAnyModalOpen, let thread = activeThread, thread.id == openThreadId,
+                  thread.summary.source != .orca, hasText(draftText) else { return }
+            target = .reply(threadId: thread.id)
+        }
+        // Otherwise the keys 1 to 3 would be typed into the message behind the picker.
+        NSApp?.keyWindow?.makeFirstResponder(nil)
+        withAnimation(DreamMotion.modalEnter) { sendLaterTarget = target }
+    }
+
+    func closeSendLater() {
+        withAnimation(DreamMotion.modalExit) { sendLaterTarget = nil }
+    }
+
+    var canSendComposeDraft: Bool {
+        let draft = composeDraft
+        guard m365Auth.signedIn else { return false }
+        if draft.forward != nil { return draft.to.contains("@") }
+        guard !draft.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        switch draft.channel {
+        case .outlook, .newTeamsDM: return draft.to.contains("@")
+        case .teams: return !draft.teamsThreadId.isEmpty
+        }
+    }
+
     public func discardComposeDraft() {
         composeDraft = ComposeDraft()
         closeCompose()
@@ -1274,6 +1319,9 @@ public final class WorkspaceController {
                         self.failedSendCount += 1
                         self.returnComposeDraft(draft)
                         self.showToast(ToastPayload(message: "Not sent: \(result.message). Press C to get it back", isError: true))
+                        NotificationBridge.shared.postNotSent(
+                            to: targetLabel, reason: result.message, text: body, threadId: nil
+                        )
                     }
                 }
             }
@@ -1617,7 +1665,8 @@ public final class WorkspaceController {
             replies: replies,
             unifiedComposer: unifiedComposerText,
             compose: ([composeDraft] + heldComposeDrafts.reversed()).filter { !$0.isEmpty },
-            inFlight: pendingSends
+            inFlight: pendingSends,
+            scheduled: scheduledMessages
         )
     }
 
@@ -1672,6 +1721,7 @@ public final class WorkspaceController {
         saved.compose.first.map(returnComposeDraft)
         saved.compose.dropFirst().reversed().forEach(returnComposeDraft)
         returned.forEach { returnToDrafts($0.content) }
+        scheduledMessages = saved.scheduled ?? []
         didRestoreDrafts = true
         await saveDraftsNow()
 
@@ -1695,8 +1745,10 @@ public final class WorkspaceController {
     /// Settles every unsent message before the app quits. Returns false if it should stay open.
     func prepareToQuit(
         deliveryTimeout: TimeInterval = 20,
+        confirmScheduled: @MainActor ([ScheduledMessage]) async -> Bool = { _ in true },
         ask: @MainActor ([String]) async -> QuitChoice
     ) async -> Bool {
+        if !scheduledMessages.isEmpty, await !confirmScheduled(scheduledMessages) { return false }
         let failuresBefore = failedSendCount
         let outlookChanges = Set(pendingSends.filter(\.isOutlookChange).map(\.actionId))
         let queued = await outboxEngine.pauseAll()
@@ -2509,7 +2561,7 @@ public final class WorkspaceController {
         scheduleDraftSave()
     }
 
-    private func returnToDrafts(_ content: UnsentDrafts.InFlight.Content) {
+    func returnToDrafts(_ content: UnsentDrafts.InFlight.Content) {
         switch content {
         case .reply(let threadId, let text, let replyAll):
             returnReplyText(text, threadId: threadId, replyAll: replyAll)
@@ -2545,8 +2597,13 @@ public final class WorkspaceController {
     }
 
     /// Goes through the same undo window as any other reply. Text that can't be sent is kept as a draft.
-    func replyFromNotification(_ text: String, threadId: String) async {
+    func sendReplyInBackground(_ text: String, threadId: String, replyAll: Bool = false) async {
         guard let thread = try? await database.fetchThreadDetail(id: threadId) else {
+            var draft = ComposeDraft()
+            draft.channel = threadId.hasPrefix("outlook-") ? .outlook : .teams
+            draft.body = text
+            returnComposeDraft(draft)
+            showToast(ToastPayload(message: "Not sent: the conversation is no longer in Copycat. Press C to get your text back", isError: true))
             NotificationBridge.shared.postNotSent(
                 to: "this conversation", reason: "It's no longer in Copycat", text: text, threadId: threadId
             )
@@ -2555,15 +2612,8 @@ public final class WorkspaceController {
         let recipient = thread.summary.channelOrWorkspace ?? thread.summary.senderName
 
         if thread.summary.source == .teams || thread.summary.source == .outlook {
-            // The reply may have launched Copycat, so the stored sign-in may still be loading.
-            await m365MCP.restoreStoredSession()
-            for _ in 0..<50 {
-                if await m365MCP.isSignedIn() { break }
-                if inMemoryMode { break }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-            guard await m365MCP.isSignedIn(), thread.summary.externalId?.isEmpty == false else {
-                returnReplyText(text, threadId: threadId, replyAll: false)
+            guard await waitForSignIn(), thread.summary.externalId?.isEmpty == false else {
+                returnReplyText(text, threadId: threadId, replyAll: replyAll)
                 let reason = "Sign in to Microsoft 365 in Connections to send"
                 showToast(ToastPayload(message: "Not sent: \(reason)", isError: true))
                 NotificationBridge.shared.postNotSent(to: recipient, reason: reason, text: text, threadId: threadId)
@@ -2572,13 +2622,13 @@ public final class WorkspaceController {
         }
 
         guard !isSending(threadId: threadId) else {
-            returnReplyText(text, threadId: threadId, replyAll: false)
+            returnReplyText(text, threadId: threadId, replyAll: replyAll)
             NotificationBridge.shared.postNotSent(
                 to: recipient, reason: "Your last message there is still being sent", text: text, threadId: threadId
             )
             return
         }
-        if await enqueueHumanReply(thread: thread, text: text, replyAll: false, clearComposerDraft: false) {
+        if await enqueueHumanReply(thread: thread, text: text, replyAll: replyAll, clearComposerDraft: false) {
             let queued = pendingSends.last {
                 if case .reply(threadId, _, _) = $0.content { return true }
                 return false
@@ -2591,6 +2641,26 @@ public final class WorkspaceController {
                 to: recipient, reason: "The message couldn't be queued", text: text, threadId: threadId
             )
         }
+    }
+
+    /// Copycat may have been launched by this very message, so the stored sign-in may still be loading.
+    private func waitForSignIn() async -> Bool {
+        guard !inMemoryMode else { return await m365MCP.isSignedIn() }
+        await m365MCP.restoreStoredSession()
+        for _ in 0..<50 {
+            if await m365MCP.isSignedIn() { return true }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return false
+    }
+
+    func sendComposeInBackground(_ draft: ComposeDraft, recipient: String) async {
+        let signedIn = await waitForSignIn()
+        if signedIn || draft.channel == .teams, await queueComposeDraft(draft) { return }
+        returnComposeDraft(draft)
+        let reason = signedIn ? "The message couldn't be queued" : "Sign in to Microsoft 365 in Connections to send"
+        showToast(ToastPayload(message: "Not sent to \(recipient): \(reason). Press C to get it back", isError: true))
+        NotificationBridge.shared.postNotSent(to: recipient, reason: reason, text: draft.summaryText, threadId: nil)
     }
 
     /// The toast's own Undo button reverses what that toast describes.
@@ -3253,8 +3323,13 @@ public final class WorkspaceController {
 
     public func signOutM365() async {
         await m365MCP.signOut()
+        let cancelled = scheduledMessages.count
         await clearLocalM365State(subtitle: "Signed out")
-        showToast(ToastPayload(message: "Signed out · local Microsoft 365 cache cleared"))
+        showToast(ToastPayload(
+            message: cancelled == 0
+                ? "Signed out · local Microsoft 365 cache cleared"
+                : "Signed out · \(cancelled) scheduled message\(cancelled == 1 ? "" : "s") cancelled"
+        ))
     }
 
     private func clearLocalM365State(subtitle: String) async {
@@ -3280,6 +3355,7 @@ public final class WorkspaceController {
         unsentDrafts = unsentDrafts.filter { !$0.key.hasPrefix("teams-live-") && !$0.key.hasPrefix("outlook-live-") }
         composeDraft = ComposeDraft()
         heldComposeDrafts = []
+        scheduledMessages = []
         await saveDraftsNow()
         await reloadAll()
     }

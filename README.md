@@ -122,6 +122,7 @@ To package a distributable drag-and-drop `.dmg` + `.zip` + `SHA256SUMS.txt` unde
 | `U` | Toggle Read / Unread (syncs with Outlook) |
 | `S` | Star / Unstar |
 | `R` / `⌘↵` | Focus reply · Send (5-second `Undo Z` grace bar on M365) |
+| `⌘⇧↵` | Send later (Copycat has to be running at that time) |
 | `E` / `L` | Mark Done · Mute |
 | `Z` / `⌘Z` | Undo (5s Outbox cancel or 20-step triage stack) |
 | `⌘⇧O` | Toggle Agents between **By Project** and **Unified Flow** |

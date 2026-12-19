@@ -68,14 +68,14 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
     private static func sendingId(_ actionId: String) -> String { "copycat-sending-\(actionId)" }
 
     /// A failed message must not go unnoticed because the user is in another app.
-    func postNotSent(to recipient: String, reason: String, text: String, threadId: String) {
+    func postNotSent(to recipient: String, reason: String, text: String, threadId: String?) {
         guard isBundledApp, !isFrontmost else { return }
         let content = UNMutableNotificationContent()
         content.title = "Not sent to \(recipient)"
         content.subtitle = reason
         content.body = "Kept as a draft: \(text)"
         content.sound = .default
-        content.userInfo = ["threadId": threadId]
+        if let threadId { content.userInfo = ["threadId": threadId] }
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: "copycat-not-sent-\(UUID().uuidString)", content: content, trigger: nil)
         )

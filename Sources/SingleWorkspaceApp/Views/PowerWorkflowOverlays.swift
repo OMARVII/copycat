@@ -741,22 +741,8 @@ struct QuickComposeOverlay: View {
                         }
                         Spacer()
 
-                        let canSend: Bool = {
-                            guard controller.m365Auth.signedIn else { return false }
-                            if isForwardMode {
-                                return draft.to.contains("@")
-                            }
-                            guard !draft.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                                return false
-                            }
-                            if draft.channel == .outlook {
-                                return draft.to.contains("@")
-                            }
-                            if draft.channel == .newTeamsDM {
-                                return draft.to.contains("@")
-                            }
-                            return !draft.teamsThreadId.isEmpty && !controller.isSending(threadId: draft.teamsThreadId)
-                        }()
+                        let canSend = controller.canSendComposeDraft
+                            && !(draft.channel == .teams && controller.isSending(threadId: draft.teamsThreadId))
 
                         if !draft.isEmpty {
                             Button("Discard") { controller.discardComposeDraft() }
@@ -765,6 +751,8 @@ struct QuickComposeOverlay: View {
                                 .buttonStyle(DreamPressButtonStyle())
                                 .help("Delete this draft. Esc keeps it")
                         }
+
+                        SendLaterButton(enabled: canSend) { controller.openSendLater() }
 
                         Button {
                             Task { await controller.sendComposeDraft() }
@@ -778,7 +766,7 @@ struct QuickComposeOverlay: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
                         .buttonStyle(DreamPressButtonStyle())
-                        .disabled(!canSend)
+                        .disabled(!canSend || controller.sendLaterTarget != nil)
                         .keyboardShortcut(.return, modifiers: .command)
                     }
                     .padding(.top, 4)

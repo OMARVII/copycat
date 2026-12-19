@@ -1345,7 +1345,16 @@ struct ThreadDetailView: View {
             return "Reply to \(target)…"
         }()
 
-        return VStack(spacing: 0) {
+        return VStack(spacing: 6) {
+            ForEach(controller.scheduledMessages(for: thread.id)) { message in
+                ScheduledMessageBanner(controller: controller, message: message)
+            }
+            composerBox(binding: binding, canSend: canSend, placeholder: placeholder)
+        }
+    }
+
+    private func composerBox(binding: Binding<String>, canSend: Bool, placeholder: String) -> some View {
+        VStack(spacing: 0) {
             // Quick prompt chips when an Orca agent is waiting/blocked (pre-fills composer, zero auto-send!)
             if isAgentThread && (thread.summary.agentState == .waiting || thread.summary.agentState == .blocked) && controller.agentReplyText.isEmpty {
                 HStack(spacing: 6) {
@@ -1415,6 +1424,10 @@ struct ThreadDetailView: View {
                     .foregroundStyle(p.text)
                     .lineLimit(1...5)
                     .focused($composerFocused)
+
+                if !isAgentThread {
+                    SendLaterButton(enabled: canSend && controller.m365Auth.signedIn) { controller.openSendLater() }
+                }
 
                 Button {
                     if isAgentThread {
